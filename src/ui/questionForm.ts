@@ -1,0 +1,306 @@
+import { formatDistance, PRESETS } from "../core/game";
+import { haversine, MILE_M, type LatLon } from "../core/geo";
+import { answerFor, describeQuestion, MissingFeaturesError, tentacleOptions, type Question } from "../core/questions";
+import { el, field, options } from "./dom";
+import type { AppState } from "./main";
+
+export interface FormHelpers {
+  pick: (prompt: string, cb: (p: LatLon) => void) => void;
+  locate: (cb: (p: LatLon) => void) => void;
+}
+
+type QType = Question["type"];
+
+interface Draft {
+  type: QType;
+  seeker?: LatLon;
+  to?: LatLon;
+  hider?: LatLon;
+  radiusM: number;
+  subject: string;
+  route: number;
+  answer: string;
+  result?: string;
+}
+
+const drafts: Record<"ask" | "answer", Draft> = {
+  ask: { type: "radar", radiusM: MILE_M, subject: "", route: -1, answer: "yes" },
+  answer: { type: "radar", radiusM: MILE_M, subject: "", route: -1, answer: "yes" },
+};
+
+const TYPES: { value: QType; label: string }[] = [
+  { value: "radar", label: "Radar (are you within X of me?)" },
+  { value: "thermometer", label: "Thermometer (hotter or colder?)" },
+  { value: "measuring", label: "Measuring (closer or further from X?)" },
+  { value: "matching", label: "Matching (same nearest X?)" },
+  { value: "tentacles", label: "Tentacles (which X are you nearest?)" },
+  { value: "transit-line", label: "Transit line (does my train stop at your station?)" },
+];
+
+const ANSWERS: Record<Exclude<QType, "tentacles">, string[]> = {
+  radar: ["yes", "no"],
+  thermometer: ["hotter", "colder"],
+  measuring: ["closer", "further"],
+  matching: ["yes", "no"],
+  "transit-line": ["yes", "no"],
+};
+
+/** Build the Question described by a draft, or explain what is missing. */
+function toQuestion(d: Draft): Question | string {
+  const answer = d.answer;
+  switch (d.type) {
+    case "radar":
+      if (!d.seeker) return "Set the seekers' location";
+      return { type: "radar", seeker: d.seeker, radiusM: d.radiusM, answer: answer as "yes" | "no" };
+    case "thermometer":
+      if (!d.seeker || !d.to) return "Set both the start and end of the thermometer";
+      return { type: "thermometer", from: d.seeker, to: d.to, answer: answer as "hotter" | "colder" };
+    case "measuring":
+      if (!d.seeker) return "Set the seekers' location";
+      if (!d.subject) return "Choose what to measure to";
+      return { type: "measuring", seeker: d.seeker, subject: d.subject, answer: answer as "closer" | "further" };
+    case "matching":
+      if (!d.seeker) return "Set the seekers' location";
+      if (!d.subject) return "Choose what to match";
+      return d.subject === "name-length"
+        ? { type: "matching", seeker: d.seeker, subject: "station", compare: "name-length", answer: answer as "yes" | "no" }
+        : { type: "matching", seeker: d.seeker, subject: d.subject, answer: answer as "yes" | "no" };
+    case "tentacles":
+      if (!d.seeker) return "Set the seekers' location";
+      if (!d.subject) return "Choose a tentacle category";
+      return {
+        type: "tentacles",
+        seeker: d.seeker,
+        subject: d.subject,
+        radiusM: d.radiusM,
+        answer: answer === "" ? null : answer,
+      };
+    case "transit-line":
+      if (d.route < 0) return "Choose the line you are on";
+      return { type: "transit-line", route: d.route, routeName: "", answer: answer as "yes" | "no" };
+  }
+}
+
+export function questionForm(
+  state: AppState,
+  mode: "ask" | "answer",
+  onDone: (q: Question | null) => void,
+  helpers: FormHelpers,
+): HTMLElement {
+  const d = drafts[mode];
+  const preset = PRESETS[state.settings.size];
+  const container = el("div", { class: "card" });
+  const rerender = () => container.replaceWith(questionForm(state, mode, onDone, helpers));
+  const fallback = state.lastPoint ?? state.settings.origin ?? undefined;
+  d.seeker ??= fallback;
+  if (mode === "answer" && state.selected !== null && !d.hider) {
+    const z = state.zones[state.selected];
+    d.hider = { lat: z.lat, lon: z.lon };
+  }
+
+  const point = (label: string, value: LatLon | undefined, set: (p: LatLon) => void) =>
+    el(
+      "div",
+      { class: "pick" },
+      el("code", {}, `${label}: ${value ? `${value.lat.toFixed(5)}, ${value.lon.toFixed(5)}` : "not set"}`),
+      el("button", { onclick: () => helpers.pick(`Click the map: ${label.toLowerCase()}`, (p) => (set(p), rerender())) }, "Map"),
+      el("button", { onclick: () => helpers.locate((p) => (set(p), rerender())) }, "Here"),
+    );
+
+  const select = (label: string, value: string, opts: { value: string; label: string }[], set: (v: string) => void) =>
+    field(
+      label,
+      el(
+        "select",
+        { onchange: (e: Event) => (set((e.target as HTMLSelectElement).value), rerender()) },
+        options(opts, value),
+      ),
+    );
+
+  const setLabels = (filter: (k: string) => boolean) =>
+    [...state.sets.values()]
+      .filter((s) => filter(s.key))
+      .map((s) => ({ value: s.key, label: `${s.label} (${s.features.length})` }));
+
+  const parts: (HTMLElement | null)[] = [];
+  parts.push(
+    select("Question", d.type, TYPES, (v) => {
+      d.type = v as QType;
+      d.subject = "";
+      d.answer = v === "tentacles" ? "" : ANSWERS[v as Exclude<QType, "tentacles">][0];
+      if (v === "tentacles") d.radiusM = preset.tentacles[0]?.radiusM ?? MILE_M;
+      if (v === "radar") d.radiusM = MILE_M;
+      d.result = undefined;
+    }),
+  );
+
+  if (d.type === "thermometer") {
+    parts.push(point("Seekers started at", d.seeker, (p) => (d.seeker = p)));
+    parts.push(point("Seekers ended at", d.to, (p) => (d.to = p)));
+    if (d.seeker && d.to) {
+      parts.push(
+        el(
+          "div",
+          { class: "muted" },
+          `Travelled ${formatDistance(haversine(d.seeker, d.to))}. Allowed: ${preset.thermometerM.map(formatDistance).join(", ")}.`,
+        ),
+      );
+    }
+  } else if (d.type !== "transit-line") {
+    parts.push(point("Seekers are at", d.seeker, (p) => (d.seeker = p)));
+  }
+
+  if (d.type === "radar") {
+    parts.push(
+      select(
+        "Distance",
+        String(d.radiusM),
+        preset.radarM.map((m) => ({ value: String(m), label: formatDistance(m) })),
+        (v) => (d.radiusM = Number(v)),
+      ),
+    );
+  }
+  if (d.type === "measuring") {
+    parts.push(
+      select(
+        "Measure to nearest",
+        d.subject,
+        [{ value: "", label: "Choose..." }, ...setLabels((k) => !!state.sets.get(k)?.measuring)],
+        (v) => (d.subject = v),
+      ),
+    );
+  }
+  if (d.type === "matching") {
+    parts.push(
+      select(
+        "Match nearest",
+        d.subject,
+        [
+          { value: "", label: "Choose..." },
+          { value: "name-length", label: "Station name length" },
+          ...setLabels((k) => !!state.sets.get(k)?.matching),
+        ],
+        (v) => (d.subject = v),
+      ),
+    );
+  }
+  if (d.type === "tentacles") {
+    const radii = [...new Set([MILE_M, 15 * MILE_M, ...preset.tentacles.map((t) => t.radiusM)])];
+    parts.push(
+      el(
+        "div",
+        { class: "row" },
+        select(
+          "Category",
+          d.subject,
+          [{ value: "", label: "Choose..." }, ...setLabels((k) => !["station", "rail-station"].includes(k))],
+          (v) => ((d.subject = v), (d.answer = "")),
+        ),
+        select(
+          "Within",
+          String(d.radiusM),
+          radii.map((m) => ({ value: String(m), label: formatDistance(m) })),
+          (v) => ((d.radiusM = Number(v)), (d.answer = "")),
+        ),
+      ),
+    );
+  }
+  if (d.type === "transit-line") {
+    const routes = state.feed?.routes ?? [];
+    parts.push(
+      select(
+        "Line the seekers are riding",
+        String(d.route),
+        [
+          { value: "-1", label: "Choose..." },
+          ...routes
+            .map((r, i) => ({ value: String(i), label: [r.shortName, r.longName].filter(Boolean).join(" ") || r.id }))
+            .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true })),
+        ],
+        (v) => (d.route = Number(v)),
+      ),
+    );
+  }
+
+  if (mode === "ask") {
+    if (d.type === "tentacles") {
+      const opts = d.seeker ? tentacleOptions(d.seeker, d.radiusM, state.sets.get(d.subject)) : [];
+      parts.push(
+        select(
+          "Hider's answer",
+          d.answer,
+          [
+            { value: "", label: "Not within reach" },
+            ...opts.map((o) => ({ value: o.feature.id, label: `${o.feature.name} (${formatDistance(o.dist)})` })),
+          ],
+          (v) => (d.answer = v),
+        ),
+      );
+    } else {
+      parts.push(
+        select(
+          "Hider's answer",
+          d.answer,
+          ANSWERS[d.type].map((a) => ({ value: a, label: a })),
+          (v) => (d.answer = v),
+        ),
+      );
+    }
+    const msg = el("div", { class: "status error" });
+    parts.push(
+      el(
+        "button",
+        {
+          class: "primary",
+          onclick: () => {
+            const q = toQuestion(d);
+            if (typeof q === "string") return void (msg.textContent = q);
+            if (q.type === "transit-line") {
+              const r = state.feed?.routes[q.route];
+              q.routeName = r ? r.shortName || r.longName || r.id : String(q.route);
+            }
+            d.seeker = undefined;
+            d.to = undefined;
+            onDone(q);
+          },
+        },
+        "Apply answer",
+      ),
+      msg,
+    );
+  } else {
+    parts.push(point("I am hiding at", d.hider, (p) => (d.hider = p)));
+    parts.push(
+      el(
+        "button",
+        {
+          class: "primary",
+          onclick: () => {
+            const q = toQuestion({ ...d, answer: d.type === "tentacles" ? "" : ANSWERS[d.type][0] });
+            if (typeof q === "string") d.result = q;
+            else if (!d.hider) d.result = "Set where you are hiding";
+            else {
+              try {
+                const a = answerFor(q, d.hider, state.sets);
+                if (q.type === "transit-line") {
+                  const r = state.feed?.routes[q.route];
+                  q.routeName = r ? r.shortName || r.longName || r.id : "";
+                }
+                const answered = { ...q, answer: a } as Question;
+                d.result = `Answer: ${describeQuestion(answered, state.sets, formatDistance).split(": ").slice(1).join(": ")}`;
+              } catch (e) {
+                d.result = e instanceof MissingFeaturesError ? `Load ${e.subject} places first` : (e as Error).message;
+              }
+            }
+            rerender();
+          },
+        },
+        "Work out my answer",
+      ),
+      d.result ? el("div", { style: "margin-top:6px;font-weight:600" }, d.result) : null,
+    );
+  }
+
+  container.append(...parts.filter((p): p is HTMLElement => p !== null));
+  return container;
+}

@@ -1,0 +1,62 @@
+import type { LatLon } from "./geo";
+import type { GtfsFeed } from "./gtfs";
+import { PointIndex } from "./spatialIndex";
+
+/** A named place that questions can refer to (a museum, a station...). */
+export interface Feature extends LatLon {
+  id: string;
+  name: string;
+  /** For stations: indices of routes calling there. */
+  routes?: number[];
+}
+
+export interface FeatureSet {
+  /** Stable key, e.g. "museum" or "rail-station". */
+  key: string;
+  label: string;
+  features: Feature[];
+  index: PointIndex<Feature>;
+  /** Which question kinds this set can be the subject of. */
+  measuring: boolean;
+  matching: boolean;
+}
+
+export function makeFeatureSet(
+  key: string,
+  label: string,
+  features: Feature[],
+  kinds: { measuring?: boolean; matching?: boolean } = {},
+): FeatureSet {
+  return {
+    key,
+    label,
+    features,
+    index: new PointIndex(features, 1500),
+    measuring: kinds.measuring ?? true,
+    matching: kinds.matching ?? true,
+  };
+}
+
+/** GTFS route types counted as rail for "rail station" questions. */
+const RAIL_TYPES = new Set([0, 1, 2, 5, 7, 12, 100, 101, 102, 103, 106, 109, 400, 401, 402, 900]);
+export const isRailRouteType = (t: number) =>
+  RAIL_TYPES.has(t) || (t >= 100 && t < 200) || (t >= 400 && t < 500) || (t >= 900 && t < 1000);
+
+/** Feature sets derived from a GTFS feed, available without network access. */
+export function gtfsFeatureSets(feed: GtfsFeed): FeatureSet[] {
+  const stations: Feature[] = feed.stations.map((s) => ({
+    id: s.id,
+    name: s.name,
+    lat: s.lat,
+    lon: s.lon,
+    routes: s.routes,
+  }));
+  const rail = stations.filter((s) => s.routes!.some((r) => isRailRouteType(feed.routes[r].type)));
+  // "station" backs the station name length and transit line questions.
+  const sets = [
+    makeFeatureSet("station", "Transit station", stations, { measuring: false, matching: false }),
+  ];
+  if (rail.length)
+    sets.push(makeFeatureSet("rail-station", "Rail station", rail, { matching: false }));
+  return sets;
+}

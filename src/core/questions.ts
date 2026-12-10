@@ -1,0 +1,171 @@
+import type { FeatureSet } from "./features";
+import { haversine, LocalProjection, type LatLon } from "./geo";
+
+/**
+ * A question as asked by the seekers, together with the hider's answer.
+ * Every question compiles to a predicate over a possible hider position.
+ */
+export type Question =
+  | { type: "radar"; seeker: LatLon; radiusM: number; answer: "yes" | "no" }
+  | { type: "thermometer"; from: LatLon; to: LatLon; answer: "hotter" | "colder" }
+  | { type: "measuring"; seeker: LatLon; subject: string; answer: "closer" | "further" }
+  | {
+      type: "matching";
+      seeker: LatLon;
+      subject: string;
+      /** "same" compares the nearest feature itself, "name-length" its name length. */
+      compare?: "same" | "name-length";
+      answer: "yes" | "no";
+    }
+  | {
+      type: "tentacles";
+      seeker: LatLon;
+      subject: string;
+      radiusM: number;
+      /** Feature id named by the hider, or null for "not within reach". */
+      answer: string | null;
+    }
+  | {
+      type: "transit-line";
+      /** Route index the seekers are riding. */
+      route: number;
+      routeName: string;
+      answer: "yes" | "no";
+    };
+
+export type Predicate = (p: LatLon) => boolean;
+
+export class MissingFeaturesError extends Error {
+  constructor(readonly subject: string) {
+    super(`No places loaded for "${subject}"`);
+  }
+}
+
+function nearestKey(set: FeatureSet, p: LatLon, compare: "same" | "name-length"): string | number {
+  const n = set.index.nearest(p);
+  if (n.index < 0) return "";
+  const f = set.features[n.index];
+  return compare === "name-length" ? stationNameLength(f.name) : f.id;
+}
+
+/** Character count used for "station name length" (spaces and hyphens count). */
+export function stationNameLength(name: string): number {
+  return [...name.trim()].length;
+}
+
+export function compileQuestion(q: Question, sets: Map<string, FeatureSet>): Predicate {
+  const need = (key: string) => {
+    const s = sets.get(key);
+    if (!s || s.features.length === 0) throw new MissingFeaturesError(key);
+    return s;
+  };
+  switch (q.type) {
+    case "radar": {
+      const inside = q.answer === "yes";
+      return (p) => haversine(p, q.seeker) <= q.radiusM === inside;
+    }
+    case "thermometer": {
+      // Hotter means the hider is closer to the new position than the old one.
+      const proj = new LocalProjection((q.from.lat + q.to.lat) / 2);
+      const hotter = q.answer === "hotter";
+      return (p) =>
+        proj.dist2(p.lat, p.lon, q.to.lat, q.to.lon) < proj.dist2(p.lat, p.lon, q.from.lat, q.from.lon) ===
+        hotter;
+    }
+    case "measuring": {
+      const set = need(q.subject);
+      const seekerD = set.index.nearest(q.seeker).dist;
+      const closer = q.answer === "closer";
+      return (p) => set.index.nearest(p).dist < seekerD === closer;
+    }
+    case "matching": {
+      const set = need(q.subject);
+      const compare = q.compare ?? "same";
+      const seekerKey = nearestKey(set, q.seeker, compare);
+      const same = q.answer === "yes";
+      return (p) => (nearestKey(set, p, compare) === seekerKey) === same;
+    }
+    case "tentacles": {
+      const set = need(q.subject);
+      const inReach = set.index.within(q.seeker, q.radiusM);
+      if (q.answer === null) return (p) => haversine(p, q.seeker) > q.radiusM;
+      const named = set.features.findIndex((f) => f.id === q.answer);
+      const allowed = new Set(inReach);
+      return (p) => {
+        if (haversine(p, q.seeker) > q.radiusM) return false;
+        return set.index.nearest(p, (i) => allowed.has(i)).index === named;
+      };
+    }
+    case "transit-line": {
+      const set = need("station");
+      const yes = q.answer === "yes";
+      return (p) => {
+        const n = set.index.nearest(p);
+        const served = n.index >= 0 && (set.features[n.index].routes ?? []).includes(q.route);
+        return served === yes;
+      };
+    }
+  }
+}
+
+/** Short human description of a question and its answer. */
+export function describeQuestion(q: Question, sets: Map<string, FeatureSet>, fmt: (m: number) => string): string {
+  const label = (k: string) => sets.get(k)?.label ?? k;
+  switch (q.type) {
+    case "radar":
+      return `Radar ${fmt(q.radiusM)}: ${q.answer}`;
+    case "thermometer":
+      return `Thermometer ${fmt(haversine(q.from, q.to))}: ${q.answer}`;
+    case "measuring":
+      return `Measuring, ${label(q.subject)}: ${q.answer}`;
+    case "matching":
+      return `Matching, ${q.compare === "name-length" ? "station name length" : label(q.subject)}: ${q.answer}`;
+    case "tentacles": {
+      const f = sets.get(q.subject)?.features.find((x) => x.id === q.answer);
+      return `Tentacles ${fmt(q.radiusM)}, ${label(q.subject)}: ${q.answer === null ? "not in reach" : (f?.name ?? q.answer)}`;
+    }
+    case "transit-line":
+      return `Transit line ${q.routeName}: ${q.answer}`;
+  }
+}
+
+/** The positive answer for each binary question type. */
+const POSITIVE: Record<Exclude<Question["type"], "tentacles">, string> = {
+  radar: "yes",
+  thermometer: "hotter",
+  measuring: "closer",
+  matching: "yes",
+  "transit-line": "yes",
+};
+const NEGATIVE: Record<Exclude<Question["type"], "tentacles">, string> = {
+  radar: "no",
+  thermometer: "colder",
+  measuring: "further",
+  matching: "no",
+  "transit-line": "no",
+};
+
+/**
+ * Work out the true answer for a hider standing at a point. Useful for the
+ * hider, and for checking answers. The question's own answer is ignored.
+ */
+export function answerFor(q: Question, hider: LatLon, sets: Map<string, FeatureSet>): Question["answer"] {
+  if (q.type === "tentacles") {
+    const set = sets.get(q.subject);
+    if (!set || haversine(hider, q.seeker) > q.radiusM) return null;
+    const allowed = new Set(set.index.within(q.seeker, q.radiusM));
+    if (allowed.size === 0) return null;
+    return set.features[set.index.nearest(hider, (i) => allowed.has(i)).index].id;
+  }
+  const positive = { ...q, answer: POSITIVE[q.type] } as Question;
+  return (compileQuestion(positive, sets)(hider) ? POSITIVE[q.type] : NEGATIVE[q.type]) as Question["answer"];
+}
+
+/** Features a tentacle question could name, nearest first. */
+export function tentacleOptions(seeker: LatLon, radiusM: number, set: FeatureSet | undefined) {
+  if (!set) return [];
+  return set.index
+    .within(seeker, radiusM)
+    .map((i) => ({ feature: set.features[i], dist: haversine(seeker, set.features[i]) }))
+    .sort((a, b) => a.dist - b.dist);
+}
