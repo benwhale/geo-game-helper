@@ -114,7 +114,8 @@ could read them in developer tools.
   data; the predicate mechanism supports them once loaded).
 * Real walking network routing (OSM). Straight line times detour is used.
 * Expert Mode presets, once its exact rules are known.
-* Curse effects (they are real-world challenges; the simulator shows them
-  and the seekers clear them by hand). Overflowing Chalice's extra draws
-  are not applied.
+* Curse tasks themselves (they are real-world challenges; the simulator
+  shows the card, enforces the casting cost and the question or transit
+  block, and the seekers press Cleared when done). Photo, maze and rock
+  tower costs are taken on trust.
 * A computer seeker, and a relay server for remote play.

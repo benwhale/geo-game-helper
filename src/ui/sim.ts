@@ -8,9 +8,13 @@ import { describeQuestion, MissingFeaturesError, type Question } from "../core/q
 import type { WalkOptions } from "../core/router";
 import { fetchWeather, thinPoints, WEATHER_METRICS } from "../core/weather";
 import { botActions, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
-import { POWERUPS, type Category } from "../core/sim/cards";
+import { cardText, MOVE_MIN, POWERUPS, type Category } from "../core/sim/cards";
+import { curseText, sized } from "../core/sim/curses";
 import {
   activeCurses,
+  curseBlocksQuestion,
+  curseBonusMin,
+  curseOf,
   cardType,
   gameNow,
   hiddenSeconds,
@@ -81,6 +85,8 @@ export function createSim(host: SimHost) {
   let askTemplate = "";
   const selected = new Set<number>();
   let keepSel = new Set<number>();
+  /** Drained Brain being cast: the card played, and the questions picked so far by category. */
+  let banPick: { card: number; as?: number; picks: Record<string, string> } | null = null;
   let photoDraft: PhotoAnswer = {};
   let busy = false;
   let lastSig = "";
@@ -640,7 +646,7 @@ export function createSim(host: SimHost) {
     const open = openQuestion(s!);
     const seeker = positionOf(s!, "seeker", t);
     const menu = questionMenu(game!.config.size, game!.config.ruleset, app().sets, host.stationSetKey());
-    const available = menu.filter((m) => !s!.asked.includes(m.template));
+    const available = menu.filter((m) => !s!.asked.includes(m.template) && !s!.banned.some((b) => b.template === m.template));
     const cats = [...new Set(available.map((m) => m.category))];
     if (askCategory && !cats.includes(askCategory)) askCategory = "";
     const items = available.filter((m) => m.category === askCategory);
@@ -655,7 +661,9 @@ export function createSim(host: SimHost) {
             ? "The round is over."
             : open
               ? "Wait for the last question to be answered."
-              : null;
+              : item
+                ? curseBlocksQuestion(s!, t, item)
+                : null;
     const needsLine = item?.category === "transit-line" && seeker.route === undefined;
 
     // Thermometer in progress.
@@ -787,8 +795,22 @@ export function createSim(host: SimHost) {
   }
 
   function cursesCard(forSeeker: boolean): HTMLElement | null {
-    const list = activeCurses(s!);
-    if (!list.length) return null;
+    const t = now();
+    const size = game!.config.size;
+    const list = activeCurses(s!, t);
+    // Bonuses can still be claimed after a curse is cleared (the egg can crack later).
+    const bonusable = s!.curses.filter((c) => curseOf(c).bonus && !c.bonusMin && !list.includes(c));
+    if (!list.length && !bonusable.length && !s!.banned.length) return null;
+    const bonusBtn = (c: (typeof list)[number]) => {
+      const b = curseOf(c).bonus;
+      return b && !c.bonusMin && s!.foundAt === undefined
+        ? el(
+            "button",
+            { class: "link", title: `Award the hider ${sized(b.min, size)} minutes`, onclick: () => dispatch({ type: "curseBonus", card: c.card }, forSeeker ? "seeker" : "hider") },
+            `Bonus: ${b.when}`,
+          )
+        : null;
+    };
     return el(
       "div",
       { class: "card banner" },
@@ -796,14 +818,35 @@ export function createSim(host: SimHost) {
       el(
         "ul",
         { class: "legs" },
-        list.map((c) =>
-          el(
+        list.map((c) => {
+          const info = curseOf(c);
+          const d = info.duration;
+          const state =
+            c.endsAt !== undefined
+              ? `until ${formatTime(c.endsAt)}`
+              : c.answersLeft !== undefined
+                ? `${c.answersLeft} more answer${c.answersLeft === 1 ? "" : "s"}`
+                : c.disabled
+                  ? `${CATEGORY_LABEL[c.disabled as Category] ?? c.disabled} disabled now`
+                  : d.kind === "restOfRun"
+                    ? "rest of the run"
+                    : info.blocks.questions || info.blocks.transit
+                      ? `no ${[info.blocks.questions ? "questions" : "", info.blocks.transit ? "transit" : ""].filter(Boolean).join(" or ")} until cleared`
+                      : "until cleared";
+          return el(
             "li",
             {},
-            `${cardType(c.card).name} (cast ${formatTime(c.castAt)}): ${cardType(c.card).text} `,
-            forSeeker ? el("button", { class: "link", onclick: () => dispatch({ type: "clearCurse", card: c.card }, "seeker") }, "Cleared") : null,
-          ),
-        ),
+            el("strong", {}, info.name),
+            ` (cast ${formatTime(c.castAt)}, ${state}): ${curseText(info, size).text} `,
+            el("div", { class: "muted" }, info.ruling),
+            forSeeker && d.kind === "untilCleared"
+              ? el("button", { class: "link", onclick: () => dispatch({ type: "clearCurse", card: c.card }, "seeker") }, "Cleared")
+              : null,
+            bonusBtn(c),
+          );
+        }),
+        bonusable.map((c) => el("li", { class: "muted" }, `${curseOf(c).name} (cleared) `, bonusBtn(c))),
+        s!.banned.length ? el("li", {}, `Banned (Drained Brain): ${s!.banned.map((b) => b.label).join(", ")}`) : null,
       ),
     );
   }
@@ -973,7 +1016,14 @@ export function createSim(host: SimHost) {
           { style: "flex:1" },
           el("div", { class: "kind" }, c.kind === "time" ? "Time bonus" : c.kind === "powerup" ? "Power-up" : "Curse"),
           el("div", { style: "font-weight:600" }, c.kind === "time" ? `+${c.minutes![game!.config.size]} minutes` : c.name),
-          el("div", { class: "meta" }, c.text),
+          c.curse
+            ? el(
+                "div",
+                { class: "meta" },
+                curseText(c.curse, game!.config.size).text,
+                el("div", {}, el("strong", {}, "Casting cost: "), curseText(c.curse, game!.config.size).cost),
+              )
+            : el("div", { class: "meta" }, cardText(c, game!.config.size)),
         ),
         ...actions,
       );
@@ -999,9 +1049,10 @@ export function createSim(host: SimHost) {
             ),
           )
         : null,
+      banPicker(),
       el("h2", {}, `Your hand (${hand.length} of ${s!.hider.maxHand})`),
       over > 0 ? el("div", { class: "status error" }, `Over the limit: play or discard ${over}.`) : null,
-      el("div", { class: "muted" }, `Time bonus if found now: +${timeBonusMin(s!)} min. Tick other cards to choose what a Discard or Duplicate uses.`),
+      el("div", { class: "muted" }, `Time bonus if found now: +${timeBonusMin(s!)} min. Tick other cards to choose what a Discard, a Duplicate or a curse's casting cost uses.${curseBonusMin(s!) ? ` Curse bonuses: +${curseBonusMin(s!)} min.` : ""}`),
       hand.length
         ? el(
             "ul",
@@ -1016,10 +1067,16 @@ export function createSim(host: SimHost) {
                       {
                         onclick: () => {
                           const others = [...selected].filter((x) => x !== id);
-                          const body: ActionBody =
-                            c.key === POWERUPS.duplicate
-                              ? { type: "play", card: id, as: others[0] }
-                              : { type: "play", card: id, discard: others };
+                          const dup = c.key === POWERUPS.duplicate;
+                          const as = dup ? others[0] : undefined;
+                          const effect = as !== undefined ? cardType(as) : c;
+                          if (effect.key === "curse-drained-brain") {
+                            banPick = { card: id, as, picks: {} };
+                            return host.render();
+                          }
+                          const body: ActionBody = dup
+                            ? { type: "play", card: id, as, discard: others.slice(1) }
+                            : { type: "play", card: id, discard: others };
                           if (dispatch(body, "hider") === null) selected.clear();
                         },
                       },
@@ -1031,6 +1088,51 @@ export function createSim(host: SimHost) {
             }),
           )
         : el("div", { class: "muted" }, "No cards yet. You draw after answering questions."),
+    );
+  }
+
+  /** Curse of the Drained Brain: pick three questions in different categories to ban. */
+  function banPicker(): HTMLElement | null {
+    if (!banPick || !s!.hider.hand.includes(banPick.card)) return (banPick = null);
+    const menu = questionMenu(game!.config.size, game!.config.ruleset, app().sets, host.stationSetKey());
+    const open = openQuestion(s!);
+    const avail = menu.filter((m) => !s!.asked.includes(m.template) && !s!.banned.some((b) => b.template === m.template) && m.template !== open?.template);
+    const catOf = (c: string) => (c === "transit-line" ? "matching" : c);
+    const cats = [...new Set(avail.map((m) => catOf(m.category)))];
+    const picks = banPick.picks;
+    const chosen = Object.entries(picks).filter(([, v]) => v);
+    return el(
+      "div",
+      { class: "card banner" },
+      el("strong", {}, "Curse of the Drained Brain: ban three questions"),
+      el("div", { class: "muted" }, "Pick one question in each of three different categories. Casting it discards the rest of your hand."),
+      cats.map((cat) =>
+        field(
+          CATEGORY_LABEL[cat as Category] ?? cat,
+          el(
+            "select",
+            { onchange: (e: Event) => ((picks[cat] = (e.target as HTMLSelectElement).value), host.render()) },
+            el("option", { value: "" }, "(none)"),
+            avail.filter((m) => catOf(m.category) === cat).map((m) => el("option", { value: m.template, selected: picks[cat] === m.template }, m.label)),
+          ),
+        ),
+      ),
+      el(
+        "button",
+        {
+          class: "primary",
+          disabled: chosen.length !== 3,
+          onclick: () => {
+            const ban = chosen.map(([, tpl]) => avail.find((m) => m.template === tpl)!).map((m) => ({ template: m.template, category: m.category, label: m.label }));
+            if (dispatch({ type: "play", card: banPick!.card, as: banPick!.as, ban }, "hider") === null) {
+              banPick = null;
+              selected.clear();
+            }
+          },
+        },
+        "Cast",
+      ),
+      el("button", { class: "link", onclick: () => ((banPick = null), host.render()) }, "Cancel"),
     );
   }
 
@@ -1057,7 +1159,7 @@ export function createSim(host: SimHost) {
             "div",
             { class: "card banner" },
             el("strong", {}, "Moving"),
-            el("div", { class: "muted" }, "Travel to a new station. Your timer is paused and the seekers wait until you settle."),
+            el("div", { class: "muted" }, `Travel to a new station. You have ${sized(MOVE_MIN, game!.config.size)} minutes (from ${formatTime(s!.hider.moving!.since)}). Your timer is paused and the seekers wait until you settle.`),
             el(
               "button",
               {
@@ -1080,7 +1182,7 @@ export function createSim(host: SimHost) {
   function resultCard(): HTMLElement | null {
     if (s?.foundAt === undefined) return null;
     const hidden = hiddenSeconds(s, s.foundAt);
-    const bonus = timeBonusMin(s);
+    const bonus = timeBonusMin(s) + curseBonusMin(s);
     return el(
       "div",
       { class: "card banner" },
@@ -1088,7 +1190,7 @@ export function createSim(host: SimHost) {
       el(
         "div",
         {},
-        `Hidden for ${formatDuration(hidden)}, plus ${bonus} min of time bonuses: ${formatDuration(hidden + bonus * 60)} in total.`,
+        `Hidden for ${formatDuration(hidden)}, plus ${bonus} min of time bonuses${curseBonusMin(s) ? ` (${curseBonusMin(s)} from curses)` : ""}: ${formatDuration(hidden + bonus * 60)} in total.`,
       ),
       s.hider.zone ? el("div", { class: "muted" }, `The zone was ${s.hider.zone.name}.`) : null,
     );

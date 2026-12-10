@@ -55,22 +55,83 @@ metro lines, zoos, aquariums, amusement parks (15 mi, large only).
 
 ### The hider deck
 
-From the card list at jet-lag-web.pages.dev/cards and its rule pages:
+Read from the card images at jet-lag-web.pages.dev/cards (the same fan site
+as lifack.ch/cards) and its rule pages on 10 Dec 2026. The full card text and
+the structured data the simulator uses are in `src/core/sim/curses.ts` and
+`src/core/sim/cards.ts`. 100 cards: 55 time bonuses, 21 powerups, 24 curses
+(plus 25 blanks, left out).
 
-* Time bonuses: 25, 15, 10, 3 and 2 cards worth 5, 10, 15, 20 and 30 min
-  in large games. Each card prints three values, and the small and medium
-  values used here (2/4/6/8/12 and 3/6/9/12/18) are my reading of the
-  physical cards, not confirmed from the site. They count only if still
-  in hand when the hider is found.
-* Powerups: Veto (4), Randomize (4), Discard 1 Draw 2 (4), Discard 2 Draw 3
-  (4), Draw 1 Expand 1 (2), Duplicate (2), Move (1).
-* 24 curses, one each. Casting costs vary by game size and are printed
-  on the cards, which the site doesn't list, so the simulator leaves costs
-  to the players. Its curse texts are paraphrases.
+* **Time bonuses**, minutes for small / medium / large games (confirmed from
+  the card images): 2/3/5 ×25, 4/6/10 ×15, 6/9/15 ×10, 8/12/20 ×3,
+  12/18/30 ×2. They count only if still in hand at the end of the round.
+* **Powerups** (printed text, shortened):
+  * Veto question ×4: play instead of answering; no answer, no reward. The
+    question still counts as asked.
+  * Randomize question ×4: play instead of answering; a random unasked
+    question from the same category is asked instead. The original can be
+    asked again.
+  * Discard 1, draw 2 ×4 and Discard 2, draw 3 ×4: discard other cards, then
+    draw and keep that many.
+  * Draw 1, expand 1 ×2: draw one, and hold one more card for the rest of
+    the round (7, or 8 with both).
+  * Duplicate another card ×2: play as a copy of any card in hand; at the end
+    of the round it can copy a time bonus.
+  * Move ×1: discard your hand and tell the seekers your station; you get
+    **10 / 20 / 60 minutes** to set up a new zone while the seekers freeze and
+    your timer pauses. Not in the endgame.
+* **Curses**, one each. Casting cost, then effect (S / M / L where the card
+  prints three values). Only one curse that stops questions or transit can
+  be active at a time.
+
+| Curse | Casting cost | Effect |
+|---|---|---|
+| Bridge Troll | Seekers at least 1 / 5 / 30 mi away | Next question must be asked from under a bridge |
+| Cairn | Build a rock tower | Seekers build a rock tower as tall as yours before asking |
+| Distant Cuisine | Be at the restaurant | Seekers eat at a restaurant of a country at least as far away before asking |
+| Drained Brain | Discard your hand | Ban three questions in different categories for the rest of the run |
+| Egg Partner | Discard two cards | Seekers get an egg before asking; it is a team member; +30 / 45 / 60 min if it cracks or anyone is abandoned. Not in endgame |
+| Endless Tumble | Roll a die: 5 or 6, no effect | Seekers roll a die 100 ft and land a 5 or 6 before asking; +10 / 20 / 30 min if they hit someone |
+| Gambler's Feet | Roll a die: even, no effect | For 20 / 40 / 60 min seekers roll a die for how many steps they may take |
+| Hidden Hangman | Discard 2 cards | Seekers beat you at hangman before asking or boarding transit; clears after 1 / 2 / 3 losses plus 10 min |
+| Impressionable Consumer | Seekers' next question is free | Seekers enter a place or buy a product they saw advertised (100 ft+ away) before asking |
+| Jammed Door | Discard two cards | For 0.5 / 1 / 3 h seekers roll 2 dice (7+) to go through doorways; retry after 5 / 10 / 15 min |
+| Labyrinth | Draw a maze | Spend up to 10 / 20 / 30 min drawing a maze; seekers solve it before asking |
+| Lemon Phylactery | Discard a powerup | Each seeker wears a lemon before asking; +30 / 45 / 60 min if one falls off. Not in endgame |
+| Luxury Car | A photo of a car | Seekers photograph a more expensive car before asking |
+| Mediocre Travel Agent | Destination further from you than they are | Seekers go to a place within 0.25 / 0.25 / 0.5 mi you pick, stay 5 / 5 / 10 min, send 3 photos and bring a souvenir; +30 / 45 / 60 min if it's lost |
+| Overflowing Chalice | Discard a card | Next three questions: draw one extra card (keep the same number) |
+| Ransom Note | Spell "ransom note" as a ransom note | Next question must be a cut-out ransom note of 5+ words |
+| Right Turn | Discard a card | For 20 / 40 / 60 min seekers only turn right at street intersections |
+| Spotty Memory | Discard a time bonus | Rest of run: one rolled category is disabled, rerolled after each question |
+| The Bird Guide | Film a bird | Film a bird up to 5 / 10 / 15 min; seekers film one as long before asking |
+| The Unguided Tourist | Seekers must be outside | Seekers find a Street View spot within 500 ft before asking or using transit |
+| The U-Turn | Seekers heading the wrong way | Seekers get off at the next station (if served again within 0.5 / 0.5 / 1 h) |
+| Urban Explorer | Discard 2 cards | Rest of run: no questions on transit or in stations |
+| Water Weight | Seekers within 1,000 ft of water | Seekers carry 2 L of liquid each for the rest of the run, got before asking; +30 / 30 / 60 min if lost |
+| Zoologist | A photo of an animal | Seekers photograph a wild animal of the same class before asking |
+
 * Hand limit 6 (Draw 1 Expand 1 raises it); over the limit, play or discard
   at once. Answers are due within 5 min, photos 10 min (20 in large games).
-* Expert Mode's deck isn't known yet; the simulator uses the home game deck
-  with Expert Mode's draw rules.
+* What the simulator enforces: discard costs, the Bridge Troll distance,
+  dice costs (seeded rolls), the one-blocking-curse rule, question and
+  transit blocks until the seekers press Cleared, timed curses expiring,
+  Drained Brain bans, Spotty Memory rolls, Urban Explorer (no questions while
+  riding), Overflowing Chalice extra draws, the free question, the endgame
+  restriction, and curse bonuses (pressed by either side when earned).
+  Photo, maze, rock and restaurant costs are left to the players.
+* **Expert Mode deck:** the Expert Mode Expansion Pack (50 cards, an Expert
+  investigation book and rulebook) went on sale on the Nebula store on
+  25 Nov 2026. No card list is public yet. Two cards are legible in the
+  store's product photos:
+  * Curse of the Pocketwatch. Cost: reduce your hand size by 1. For the rest
+    of the round you may keep as many time bonuses as you like from any draw
+    (keeping several counts as one card kept).
+  * Curse of the Sandman. Cost: discard everything in your hand other than
+    time bonuses. Remove everything other than time bonuses from the deck for
+    the rest of the round.
+  The photos also show an Expert time bonus of 4 / 6 / 10 min and a card
+  titled "Ra... Ti..." (partly hidden). The simulator still uses the home
+  game deck with Expert Mode's draw rules.
 
 ### Hide + Seek: Italy (season 20, "Expert Mode")
 
@@ -175,5 +236,11 @@ gap to fill.
 * Season 20 announcement: <https://press.nebula.tv/nebula-brings-jet-lag-the-game-back-to-the-big-screen-for-season-20-with-international-theatrical-event-across-the-u-s-the-u-k-and-canada/>,
   <https://nebula.tv/jetlag/season/20>
 * Season list: <https://en.wikipedia.org/wiki/Jet_Lag:_The_Game>
+* Hider deck: card images <https://jet-lag-web.pages.dev/cards> (mirror of
+  <https://www.lifack.ch/cards>), rulings
+  <https://jet-lag-web.pages.dev/docs/hiding/the_hider_deck/curses>,
+  <https://jet-lag-web.pages.dev/docs/hiding/the_hider_deck/powerups>,
+  <https://jet-lag-web.pages.dev/docs/hiding/the_hider_deck/time_bonuses>
+* Expert Mode Expansion Pack: <https://store.nebula.tv/products/jet-lag-the-game-expert-mode-expansion-pack>
 * Community tools: <https://github.com/taibeled/JetLagHideAndSeek>,
   <https://github.com/MKuranowski/HSTool>

@@ -1,11 +1,13 @@
 import type { GameSize, Ruleset } from "../game";
+import { CURSES, curseText, curseTextAllSizes, sized, type CurseInfo, type Sized } from "./curses";
 
 /**
- * The hider deck from the Hide and Seek home game. Counts come from the
- * card list at jet-lag-web.pages.dev/cards (blank cards left out). Time
- * bonus cards print one value per game size; the large values (5 to 30
- * minutes) match that list, and the small and medium values are the ones
- * printed on the cards (40% and 60% of large).
+ * The hider deck from the Hide and Seek home game. Counts and card faces
+ * come from the card list at jet-lag-web.pages.dev/cards (blank cards left
+ * out), read from the card images on 10 Dec 2026. Time bonus cards print
+ * one value per game size: 2/3/5, 4/6/10, 6/9/15, 8/12/20 and 12/18/30
+ * minutes (small/medium/large). Power-up text is the printed wording;
+ * curses are in curses.ts.
  */
 export type CardKind = "time" | "powerup" | "curse";
 
@@ -18,7 +20,24 @@ export interface CardType {
   text: string;
   /** Time bonus minutes by game size. */
   minutes?: Record<GameSize, number>;
+  /** Printed text with sized values, as [small, medium, large] for {i}. */
+  values?: Sized[];
+  /** Full curse data, for curses. */
+  curse?: CurseInfo;
 }
+
+/** A card's text with the numbers for this game size. */
+export function cardText(c: CardType, size: GameSize): string {
+  if (c.kind === "time") return `Adds ${c.minutes![size]} minutes to your hiding time if it is in your hand at the end of the round.`;
+  if (c.curse) {
+    const t = curseText(c.curse, size);
+    return `${t.text} Casting cost: ${t.cost}`;
+  }
+  return c.text.replace(/\{(\d+)\}/g, (_, i) => String(c.values?.[Number(i)] ? sized(c.values[Number(i)], size) : "?"));
+}
+
+/** Minutes a Move gives the hider to settle into a new zone. */
+export const MOVE_MIN: Sized = [10, 20, 60];
 
 const time = (key: string, s: number, m: number, l: number, count: number): CardType => ({
   key,
@@ -50,83 +69,58 @@ export const CARD_TYPES: CardType[] = [
     kind: "powerup",
     name: "Veto question",
     count: 4,
-    text: "Play instead of answering. The question counts as asked, and you draw nothing.",
+    text: "Play instead of answering a question. No answer is given, and no reward is earned. (The question still counts as asked.)",
   },
   {
     key: POWERUPS.randomize,
     kind: "powerup",
     name: "Randomize question",
     count: 4,
-    text: "Play instead of answering. A random unasked question from the same category is asked instead.",
+    text: "Play instead of answering a question. A new unasked question from the same category is chosen, at random, which you answer instead.",
   },
   {
     key: POWERUPS.discard1,
     kind: "powerup",
     name: "Discard 1, draw 2",
     count: 4,
-    text: "Discard one other card and draw two.",
+    text: "Discard one other card from your hand. Then, draw and keep two cards from the hider deck.",
   },
   {
     key: POWERUPS.discard2,
     kind: "powerup",
     name: "Discard 2, draw 3",
     count: 4,
-    text: "Discard two other cards and draw three.",
+    text: "Discard two other cards from your hand. Then, draw and keep three cards from the hider deck.",
   },
   {
     key: POWERUPS.expand,
     kind: "powerup",
     name: "Draw 1, expand hand by 1",
     count: 2,
-    text: "Draw one card. Your hand limit goes up by one for the rest of the round.",
+    text: "Draw one card from the hider deck. For the rest of the round, you can hold one additional card in your hand.",
   },
   {
     key: POWERUPS.duplicate,
     kind: "powerup",
     name: "Duplicate another card",
     count: 2,
-    text: "Play as a copy of another card in your hand. Still in hand at the end, it doubles your biggest time bonus.",
+    text: "Play this card as a copy of any other card in your hand. This may be used to duplicate a time bonus at the end of your round.",
   },
   {
     key: POWERUPS.move,
     kind: "powerup",
     name: "Move",
     count: 1,
-    text: "Discard your whole hand and tell the seekers your station. Travel to a new zone while your timer pauses and the seekers wait. Not in the endgame.",
+    text: "Discard your hand and send the seekers the location of your transit station. This card grants a {0} minute period to establish a new hiding zone somewhere else on the game map. The seekers are frozen and your hiding timer is paused until this new hiding period has concluded. This card cannot be played during the endgame.",
+    values: [MOVE_MIN],
   },
-  ...(
-    [
-      ["Bridge Troll", "Seekers must be under a bridge when they ask their next question."],
-      ["Cairn", "You build a cairn of natural rocks; the seekers must build one as tall."],
-      ["Distant Cuisine", "Seekers must eat at a restaurant themed on a far away country or region."],
-      ["Drained Brain", "Ban some questions for the rest of the round (discard your hand to cast)."],
-      ["Egg Partner", "Seekers must get an egg and keep it safe; it counts as a seeker."],
-      ["Endless Tumble", "Seekers must roll a die 100 ft and land the number you name."],
-      ["Gambler's Feet", "Seekers roll a die for how many steps they may take at a time."],
-      ["Hidden Hangman", "Seekers must beat you at hangman before asking again."],
-      ["Impressionable Consumer", "Seekers must buy something they saw advertised."],
-      ["Jammed Door", "Seekers must roll two dice to go through doorways."],
-      ["Labyrinth", "You draw a maze; the seekers must solve it before asking again."],
-      ["Lemon Phylactery", "Seekers must keep a lemon touching one of them."],
-      ["Luxury Car", "Seekers must photograph a car more expensive than the one you photograph."],
-      ["Mediocre Travel Agent", "Seekers must visit a place you choose and bring a souvenir."],
-      ["Overflowing Chalice", "Your next questions draw an extra card."],
-      ["Ransom Note", "Seekers must ask their next question as a cut-out ransom note."],
-      ["Right Turn", "Seekers may only turn right at street intersections."],
-      ["Spotty Memory", "A rolled question category is disabled for a while."],
-      ["The Bird Guide", "Seekers must film a bird for as long as you did."],
-      ["The Unguided Tourist", "Seekers must find the place in a Street View image you send."],
-      ["The U-Turn", "Seekers must get off and turn back at the next station if heading the wrong way."],
-      ["Urban Explorer", "Seekers can't ask questions on platforms or in stations."],
-      ["Water Weight", "Seekers must carry a large amount of liquid."],
-      ["Zoologist", "Seekers must photograph an animal in the same category as yours."],
-    ] as const
-  ).map(([name, text]) => ({
-    key: `curse-${name.toLowerCase().replace(/[^a-z]+/g, "-")}`,
+  ...CURSES.map((c) => ({
+    key: c.key,
     kind: "curse" as const,
-    name: `Curse of ${name.replace(/^The /, "the ")}`,
+    name: c.name,
     count: 1,
-    text: `${text} Paraphrased: check the real card for its casting cost and details.`,
+    text: `${curseTextAllSizes(c).text} Casting cost: ${curseTextAllSizes(c).cost}`,
+    curse: c,
   })),
 ];
 
