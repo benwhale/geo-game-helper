@@ -1,6 +1,6 @@
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
-import { regionsFor } from "../server/timetables";
+import { regionsNear } from "../server/timetables";
 import { snapBox } from "../src/core/geo";
 import { trimDays } from "../server/trimDay";
 import { loadGtfsZip, parseGtfs } from "../src/core/gtfs";
@@ -62,16 +62,18 @@ describe("server timetables", () => {
     expect(feed.stops.map((s) => s.id).sort()).toEqual(["A", "B"]);
   });
 
-  it("picks BODS regions for a game area", () => {
-    const around = (lat: number, lon: number, d: number) => ({
-      minLat: lat - d,
-      maxLat: lat + d,
-      minLon: lon - d,
-      maxLon: lon + d,
-    });
-    expect(regionsFor(around(51.508, -0.128, 0.1)).map((r) => r.id)).toEqual(["london"]);
-    expect(regionsFor(around(53.48, -2.24, 0.1)).map((r) => r.id)).toContain("north_west");
-    expect(regionsFor(around(55.95, -3.19, 0.1))).toEqual([]); // Edinburgh: not in BODS
+  it("picks timetables for a start point", () => {
+    const ids = (lat: number, lon: number, km: number) => regionsNear(lat, lon, km).map((r) => r.id);
+    // Central London and central Manchester need only their own buses.
+    expect(ids(51.508, -0.128, 8)).toEqual(["london", "national_rail"]);
+    expect(ids(53.478, -2.243, 8)).toEqual(["north_west", "national_rail"]);
+    // Glossop is in the East Midlands but 4 km from the North West: home first.
+    expect(ids(53.443, -1.949, 8)).toEqual(["east_midlands", "north_west", "national_rail"]);
+    expect(ids(53.443, -1.949, 2)).toEqual(["east_midlands", "national_rail"]);
+    // Scotland and Wales: no BODS, but trains.
+    expect(ids(55.95, -3.19, 8)).toEqual(["national_rail"]);
+    expect(ids(51.48, -3.18, 8)).toEqual(["national_rail"]);
+    expect(ids(48.85, 2.35, 8)).toEqual([]); // Paris
   });
 
   it("rounds areas outward so nearby games share a download", () => {
@@ -109,5 +111,27 @@ describe("timetable service", () => {
     expect(a).not.toBe(b);
     expect(b).not.toBe(c);
     expect(loadGtfsZip(new Uint8Array((await import("node:fs")).readFileSync(c))).stops.length).toBeGreaterThan(0);
+  });
+
+  it("serves National Rail like a region", async () => {
+    const { mkdtemp, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { TimetableService } = await import("../server/timetables");
+    const dir = await mkdtemp(join(tmpdir(), "tt-"));
+    const asked: string[] = [];
+    const svc = new TimetableService({
+      cacheDir: dir,
+      log: () => {},
+      download: async (region, dest) => {
+        asked.push(region);
+        await writeFile(dest, zipOf(toyFiles()));
+      },
+    });
+    const london = { minLat: 51.3, minLon: -0.4, maxLat: 51.7, maxLon: 0.2 };
+    const path = await svc.day("national_rail", DATE, london);
+    expect(asked).toEqual(["national_rail"]);
+    expect(path).toContain("national_rail-");
+    await expect(svc.day("nowhere", DATE, london)).rejects.toThrow(/Unknown region/);
   });
 });
