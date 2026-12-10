@@ -56,11 +56,14 @@ it during a game is to serve it from your computer over
    This builds the app, serves it with `vite preview`, and puts it behind
    `tailscale serve`, which gives it a real HTTPS certificate on your
    `*.ts.net` name. It prints the URL to open on the phone, such as
-   `https://my-pc.tailnet-name.ts.net/`.
+   `https://my-pc.tailnet-name.ts.net:8443/`. It uses its own HTTPS port
+   (8443) so it can run alongside other apps you serve with Tailscale on
+   the usual port 443; set `PHONE_HTTPS_PORT` to pick another one.
 3. The first time, Tailscale prints a link to turn on Serve (HTTPS) for your
    tailnet. Open it, approve, and the command carries on.
 
-Press Ctrl+C to stop; that also removes the Tailscale serve config. Use
+Press Ctrl+C to stop; that removes this app's Tailscale serve config and
+leaves anything else alone. Use
 `npm run phone -- --dev` to serve the dev server with live reload instead.
 Only devices on your tailnet can reach it; nothing is public.
 
@@ -70,8 +73,9 @@ Nothing is shared from the computer's browser.
 
 If the script is killed without a chance to clean up (for example the
 window is closed), the serve config can stay on. Check it with
-`tailscale serve status` and clear it with `tailscale serve reset`. Stopping
-also turns off anything else this machine serves on HTTPS port 443.
+`tailscale serve status` and clear just this app with
+`tailscale serve --https=8443 off` (`tailscale serve reset` clears
+everything, including other apps).
 
 ## UK timetables
 
