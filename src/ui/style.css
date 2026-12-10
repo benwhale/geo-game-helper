@@ -68,6 +68,8 @@ html, body { margin: 0; height: 100%; background: var(--paper); }
   }
   .handle::before { content: ""; width: 44px; height: 5px; border-radius: 3px; background: #c9c3b8; }
   .brand h1 { display: none; }
+  /* Pinch to zoom; the buttons would sit over the sheet. */
+  .leaflet-control-zoom { display: none; }
   .topbar-main { display: flex; align-items: center; gap: 10px; }
   .topbar-main .tabs { flex: 1; margin: 0; }
   .tabs button { font-size: 14px; gap: 5px; min-height: 38px; }

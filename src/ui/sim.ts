@@ -415,7 +415,8 @@ export function createSim(host: SimHost) {
   function clockFace(t: number): HTMLElement[] {
     const text = clockText(t);
     const [time, ...rest] = text.split(" · ");
-    const [hm, sec] = [time.slice(0, -3), time.slice(-3)];
+    const m = /^(\d\d:\d\d)(:\d\d)(\+1)?$/.exec(time);
+    const [hm, sec] = m ? [m[1], m[2] + (m[3] ? ` ${m[3]}` : "")] : [time, ""];
     return [el("div", { class: "time" }, hm, el("small", {}, sec)), el("div", { class: "phase" }, rest.join(" · "))];
   }
 
@@ -432,7 +433,10 @@ export function createSim(host: SimHost) {
             ? "hider is moving, seekers wait"
             : `${ph === "endgame" ? "endgame" : "seeking"}, hider hidden ${formatDuration(hiddenSeconds(s, t))}`;
     const clockSecs = Math.floor(t) % 60;
-    return `${formatTime(t)}:${String(clockSecs).padStart(2, "0")} · ${what}${s.clock.paused ? " · paused" : s.clock.speed > 1 ? ` · ${s.clock.speed}x` : ""}`;
+    // formatTime marks the next day with "+1": keep it after the seconds.
+    const hm = formatTime(t);
+    const nextDay = hm.endsWith("+1") ? "+1" : "";
+    return `${hm.replace("+1", "")}:${String(clockSecs).padStart(2, "0")}${nextDay} · ${what}${s.clock.paused ? " · paused" : s.clock.speed > 1 ? ` · ${s.clock.speed}x` : ""}`;
   }
 
   function setupCard(): HTMLElement {

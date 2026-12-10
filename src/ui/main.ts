@@ -159,19 +159,45 @@ function fitTo(b: L.LatLngBoundsExpression) {
 
 let pickCallback: ((p: LatLon) => void) | null = null;
 
+/** Sheet height to go back to once a pick ends, if it was lowered for the pick. */
+let sheetBeforePick: (typeof SHEETS)[number] | null = null;
+
 function pickOnMap(prompt: string, cb: (p: LatLon) => void) {
   pickCallback = cb;
   document.body.classList.add("picking");
+  // On a phone, lower the sheet so there is map to tap.
+  if (narrow.matches && sheet !== "sheet-peek") {
+    sheetBeforePick ??= sheet;
+    setSheet("sheet-peek");
+  }
   setStatus(prompt);
 }
+
+/** Leave picking mode, raising the sheet back up if it was lowered. */
+function endPick() {
+  pickCallback = null;
+  document.body.classList.remove("picking");
+  if (sheetBeforePick) setSheet(sheetBeforePick);
+  sheetBeforePick = null;
+}
+
+function cancelPick() {
+  if (!pickCallback) return false;
+  endPick();
+  setStatus("Cancelled picking a spot.");
+  return true;
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") cancelPick();
+});
 
 map.on("click", (e: L.LeafletMouseEvent) => {
   const p = { lat: e.latlng.lat, lon: e.latlng.lng };
   state.lastPoint = p;
   if (pickCallback) {
     const cb = pickCallback;
-    pickCallback = null;
-    document.body.classList.remove("picking");
+    endPick();
     setStatus("");
     cb(p);
   }
@@ -1138,7 +1164,11 @@ function render() {
       el("button", {
         class: "handle",
         "aria-label": "Resize panel",
-        onclick: () => setSheet(SHEETS[(SHEETS.indexOf(sheet) + 1) % SHEETS.length]),
+        onclick: () => {
+          // While picking, the handle cancels the pick and restores the sheet.
+          if (cancelPick()) return;
+          setSheet(SHEETS[(SHEETS.indexOf(sheet) + 1) % SHEETS.length]);
+        },
       }),
       el(
         "div",
