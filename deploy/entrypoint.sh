@@ -17,7 +17,9 @@ log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"; }
 build() {
   log "Building $(git -C "$SRC" rev-parse --short HEAD)"
   cd "$SRC" || return 1
-  npm ci --no-audit --no-fund --loglevel=error || return 1
+  # No dependency install scripts: the build doesn't need them, and this runs
+  # whatever lands on the branch without a human step.
+  npm ci --ignore-scripts --no-audit --no-fund --loglevel=error || return 1
   npx tsc --noEmit || return 1
   rm -rf "$WWW.new"
   npx vite build --outDir "$WWW.new" --emptyOutDir || return 1

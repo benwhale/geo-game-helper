@@ -1,7 +1,7 @@
 # Always-on copy of the app that follows the main branch.
 #   docker compose -f deploy/docker-compose.yml up -d --build
 # Then expose it to your Tailscale devices (once; Tailscale remembers it):
-#   tailscale serve --bg --https=8443 http://127.0.0.1:4173
+#   tailscale serve --bg --https=10000 http://127.0.0.1:4173
 name: geo-game-helper
 services:
   web:
