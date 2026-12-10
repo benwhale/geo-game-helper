@@ -507,30 +507,34 @@ async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
   }
 }
 
-const OGL = '<a href="https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/">OGL</a>';
+/** A credit link that opens in a new tab, so a tap mid-game does not leave the app. */
+const credit = (href: string, text: string, title = text) =>
+  `<a href="${href}" target="_blank" rel="noopener" title="${title}">${text}</a>`;
 let timetableCredit = "";
 
 /**
  * Credit the timetables the server fetched, on the map as their licences
  * ask: BODS and NaPTAN under the OGL, National Rail under the Rail
  * Settlement Plan and National Rail Enquiries licences. Zips loaded by hand
- * carry their own terms, which the app cannot know.
+ * carry their own terms, which the app cannot know. Kept short, as it sits
+ * over the map on phones; hovering a link gives the full name.
  */
 function creditTimetables(sources: string[]) {
   const parts: string[] = [];
   if (sources.includes("national_rail")) {
     parts.push(
-      'rail: <a href="https://www.raildeliverygroup.com">Rail Delivery Group</a>, <a href="https://www.nationalrail.co.uk">National Rail Enquiries</a> via <a href="https://planarnetwork.github.io/gb-transit/">Planar Network</a>',
+      `${credit("https://www.raildeliverygroup.com", "RDG", "Rail Delivery Group")}/${credit("https://www.nationalrail.co.uk", "NRE", "National Rail Enquiries")} via ${credit("https://planarnetwork.github.io/gb-transit/", "Planar")}`,
     );
   }
   if (sources.some((s) => s !== "national_rail")) {
-    parts.push(`buses: <a href="https://www.bus-data.dft.gov.uk">DfT Bus Open Data Service</a>`);
+    parts.push(credit("https://www.bus-data.dft.gov.uk", "DfT BODS", "DfT Bus Open Data Service"));
   }
-  const credit = parts.length ? `Timetables ${parts.join("; ")}; stops DfT NaPTAN (${OGL})` : "";
-  if (credit === timetableCredit) return;
+  const ogl = credit("https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/", "OGL", "Open Government Licence v3.0");
+  const text = parts.length ? `Timetables ${parts.join(", ")}, NaPTAN (${ogl})` : "";
+  if (text === timetableCredit) return;
   if (timetableCredit) attribution.removeAttribution(timetableCredit);
-  if (credit) attribution.addAttribution(credit);
-  timetableCredit = credit;
+  if (text) attribution.addAttribution(text);
+  timetableCredit = text;
 }
 
 async function loadFeeds(
