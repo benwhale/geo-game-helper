@@ -86,7 +86,14 @@ Open Government Licence):
 | Greater Manchester buses and Metrolink | [TfGM GTFS](https://www.data.gov.uk/dataset/gm-public-transport-schedules-gtfs) | GTFS |
 | Historical GB snapshots | [UBDC timetable archive](https://ubdc.ac.uk/news/an-open-access-public-transport-timetable-archive-for-great-britain) | GTFS and TransXChange |
 
-National feeds are far too big for a browser, so trim them to the game
+BODS regional zips load directly: the app reads them in chunks and keeps
+only the game day, so the whole London feed (333 MB zip, 1.6 GB of stop
+times) loads in about 30 seconds on a laptop. Regional downloads are at
+`https://data.bus-data.dft.gov.uk/timetable/download/gtfs-file/<region>/`
+(for example `london`, `north_west`). See [docs/uk-testing.md](docs/uk-testing.md)
+for timings on real data.
+
+The all-England feed is too big for a browser, so trim it to the game
 area and dates first. This streams the zip, so multi-gigabyte files are fine:
 
 ```sh

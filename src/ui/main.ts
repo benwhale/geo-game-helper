@@ -8,6 +8,7 @@ import { gtfsFeatureSets, isNonBusStation, type FeatureSet } from "../core/featu
 import { effectivePreset, formatDistance, PRESETS, RULESETS, type GameSize, type Ruleset } from "../core/game";
 import { bboxOf, MILE_M, type LatLon } from "../core/geo";
 import {
+  addDays,
   buildTimetable,
   formatDuration,
   formatTime,
@@ -70,6 +71,8 @@ export interface AppState {
   tab: "hider" | "seeker";
   feed: GtfsFeed | null;
   feedName: string;
+  /** The zips the feed came from, kept to reload it for another date. */
+  feedFiles: { name: string; data: Uint8Array }[] | null;
   tt: Timetable | null;
   sets: Map<string, FeatureSet>;
   result: ReachResult | null;
@@ -92,6 +95,7 @@ const state: AppState = {
   tab: loadJson<"hider" | "seeker">("tab") ?? "hider",
   feed: null,
   feedName: "",
+  feedFiles: null,
   tt: null,
   sets: new Map(),
   result: null,
@@ -366,20 +370,29 @@ async function loadFeeds(files: { name: string; data: Uint8Array }[], store: boo
   setStatus(`Reading ${names}...`);
   await nextFrame();
   try {
-    const feeds = files.map((f) => {
+    // Only the game day and the night before are kept, so a whole regional
+    // feed (London's is 1.6 GB of stop times) fits in memory. Changing the
+    // date reloads from the same files.
+    const day = serviceDate();
+    const feeds = [];
+    for (const [k, f] of files.entries()) {
+      if (files.length > 1) setStatus(`Reading ${f.name} (${k + 1} of ${files.length})...`);
+      await nextFrame();
       try {
-        return loadGtfsZip(f.data);
+        feeds.push(loadGtfsZip(f.data, { dates: [addDays(day, -1), day] }));
       } catch (e) {
         throw new Error(`${f.name}: ${(e as Error).message}`);
       }
-    });
+    }
     const feed = mergeFeeds(feeds);
     state.feed = feed;
     state.feedName = names;
+    state.feedFiles = files;
     state.tt = null;
     for (const key of ["station", "rail-station"]) state.sets.delete(key);
     for (const s of gtfsFeatureSets(feed)) state.sets.set(s.key, s);
-    if (store) await saveFile("gtfs", { name: names, files });
+    // Storing a few hundred MB can take a while; do not hold up the map.
+    if (store) void saveFile("gtfs", { name: names, files });
     const range = feed.dateRange
       ? ` Services run ${fmtDate(feed.dateRange[0])} to ${fmtDate(feed.dateRange[1])}.`
       : "";
@@ -403,6 +416,10 @@ async function calculate() {
   const s = state.settings;
   if (!state.feed) return setStatus("Load a GTFS timetable first", true);
   if (!s.origin) return setStatus("Set the hider's start point on the map first", true);
+  if (state.feed.loadedDates && !state.feed.loadedDates.includes(serviceDate()) && state.feedFiles) {
+    await loadFeeds(state.feedFiles, false);
+    if (!state.feed?.loadedDates?.includes(serviceDate())) return;
+  }
   setStatus("Building the timetable for that day...");
   await nextFrame();
   if (!state.tt || state.tt.date !== serviceDate()) state.tt = buildTimetable(state.feed, serviceDate());

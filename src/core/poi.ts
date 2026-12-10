@@ -35,6 +35,15 @@ export const POI_CATEGORIES: PoiCategory[] = [
 ];
 
 export const OVERPASS_URL = "https://overpass-api.de/api/interpreter";
+/**
+ * Public Overpass servers, tried in order. The main one is often busy or
+ * unreachable; a working mirror is remembered for the next category.
+ */
+export const OVERPASS_URLS = [
+  OVERPASS_URL,
+  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+];
 
 export function overpassQuery(cats: PoiCategory[], bbox: BBox): string {
   const b = `${bbox.minLat},${bbox.minLon},${bbox.maxLat},${bbox.maxLon}`;
@@ -99,22 +108,44 @@ export interface FetchPoisResult {
  */
 export async function fetchPois(
   area: LatLon[],
-  opts: { padM: number; sparsePadM: number; onProgress?: (done: number, total: number) => void },
+  opts: {
+    padM: number;
+    sparsePadM: number;
+    onProgress?: (done: number, total: number) => void;
+    /** Overpass servers to try, in order. */
+    urls?: string[];
+  },
   cats: PoiCategory[] = POI_CATEGORIES,
   fetchImpl: typeof fetch = fetch,
 ): Promise<FetchPoisResult> {
   const sets: FeatureSet[] = [];
   const failed: FetchPoisResult["failed"] = [];
+  const urls = [...(opts.urls ?? OVERPASS_URLS)];
+  /** POST to each server in turn until one answers. */
+  const query = async (data: string) => {
+    let lastError = "";
+    for (let k = 0; k < urls.length; k++) {
+      try {
+        const res = await fetchImpl(urls[k], { method: "POST", body: new URLSearchParams({ data }) });
+        if (!res.ok) {
+          lastError = `Overpass returned ${res.status}`;
+          continue;
+        }
+        const json = (await res.json()) as { elements: OverpassElement[] };
+        // Try the server that worked first next time.
+        if (k > 0) urls.unshift(...urls.splice(k, 1));
+        return json;
+      } catch (e) {
+        lastError = (e as Error).message;
+      }
+    }
+    throw new Error(lastError || "No Overpass server answered");
+  };
   for (const [n, c] of cats.entries()) {
     opts.onProgress?.(n, cats.length);
     const bbox = bboxOf(area, c.sparse ? opts.sparsePadM : opts.padM);
     try {
-      const res = await fetchImpl(OVERPASS_URL, {
-        method: "POST",
-        body: new URLSearchParams({ data: overpassQuery([c], bbox) }),
-      });
-      if (!res.ok) throw new Error(`Overpass returned ${res.status}`);
-      const json = (await res.json()) as { elements: OverpassElement[] };
+      const json = await query(overpassQuery([c], bbox));
       sets.push(...featureSetsFromOverpass(json.elements, [c]));
     } catch (e) {
       failed.push({ key: c.key, error: (e as Error).message });
