@@ -54,7 +54,14 @@ export function questionMenu(
       template,
       label,
       ...more,
-      make: (pos, extra) => ({ id: extra.id, category, template, label, question: q(pos, extra) }),
+      make: (pos, extra) => ({
+        id: extra.id,
+        category,
+        template,
+        label,
+        question: q(pos, extra),
+        ...(more.distanceM !== undefined ? { distanceM: more.distanceM } : {}),
+      }),
     });
 
   for (const r of preset.radarM)

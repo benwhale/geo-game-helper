@@ -283,3 +283,64 @@ describe("zone lock", () => {
     expect(haversine(positionOf(s, "hider", hideEnd(config) + 600).pos, delta)).toBeLessThan(config.zoneRadiusM);
   });
 });
+
+describe("shared games are untrusted", () => {
+  function started() {
+    const g = game({ ...config, hider: "human" });
+    const bravo = feed.stations.find((x) => x.name === "Bravo")!;
+    g.act(START, { type: "place", who: "hider", pos: bravo }, "hider");
+    g.act(hideEnd(config), { type: "lockZone", zone: { station: 1, name: "Bravo", lat: bravo.lat, lon: bravo.lon } }, "hider");
+    return g;
+  }
+
+  it("leaves the state untouched when an action is rejected part way", () => {
+    const g = started();
+    const t = hideEnd(config) + 10;
+    const radar = questionMenu("small", "standard", sets, "station").find((m) => m.category === "radar")!;
+    expect(g.act(t, { type: "ask", q: radar.make(ORIGIN, { id: "x1" }) })).toBeNull();
+    expect(g.act(t + 1, { type: "answer", qid: "x1", answer: "no" }, "hider")).toBeNull();
+    const d = g.state().hider.pendingDraws[0];
+    expect(g.act(t + 2, { type: "keep", cards: [d.cards[0]] }, "hider")).toBeNull();
+    const before = g.state();
+    expect(before.hider.hand).toHaveLength(1);
+    // The first card is in the hand, the second isn't: nothing may be discarded.
+    const err = g.act(t + 3, { type: "discard", cards: [before.hider.hand[0], before.deck[0]] }, "hider");
+    expect(err).toMatch(/not in the hand/);
+    const after = g.state();
+    expect(after.hider.hand).toEqual(before.hider.hand);
+    expect(after.discardPile).toEqual(before.discardPile);
+  });
+
+  it("drops unsafe photo links", () => {
+    const g = started();
+    const t = hideEnd(config) + 10;
+    const q = { id: "p1", category: "photo" as const, template: "photo:x", label: "Photo", photo: "x" };
+    g.act(t, { type: "ask", q });
+    g.act(t + 1, {
+      type: "answer",
+      qid: "p1",
+      answer: null,
+      photo: { image: "javascript:alert(1)", credit: { title: "x", url: "javascript:alert(1)" }, note: "hi" },
+    }, "hider");
+    const pa = g.state().questions[0].photoAnswer!;
+    expect(pa.image).toBeUndefined();
+    expect(pa.credit).toBeUndefined();
+    expect(pa.note).toBe("hi");
+  });
+
+  it("checks the thermometer distance in the rules", () => {
+    const g = started();
+    const t = hideEnd(config) + 10;
+    const thermo = questionMenu("small", "standard", sets, "station").find((m) => m.category === "thermometer")!;
+    g.act(t, { type: "ask", q: thermo.make(ORIGIN, { id: "th" }) });
+    expect(g.act(t + 1, { type: "thermometerEnd", qid: "th", to: offset(ORIGIN, 10, 0) })).toMatch(/far enough/);
+    expect(g.act(t + 2, { type: "thermometerEnd", qid: "th", to: offset(ORIGIN, thermo.distanceM! + 5, 0) })).toBeNull();
+  });
+
+  it("rejects damaged game codes", () => {
+    const bad = encodeGame({ config: { ...config, size: "huge" as never }, actions: [] });
+    expect(() => decodeGame(bad)).toThrow(/damaged/);
+    expect(() => decodeGame("HS1:!!!")).toThrow(/damaged/);
+    expect(() => decodeGame("nope")).toThrow(/isn't/);
+  });
+});

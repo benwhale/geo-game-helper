@@ -19,6 +19,7 @@ import {
   phase,
   positionOf,
   replay,
+  safeUrl,
   timeBonusMin,
   type Action,
   type ActionBody,
@@ -30,7 +31,7 @@ import {
   type SimZone,
 } from "../core/sim/game";
 import { CATEGORY_LABEL, questionMenu, randomReplacement, type MenuItem } from "../core/sim/menu";
-import { decodeGame, encodeGame, mergeActions, type SavedGame, type SyncMessage } from "../core/sim/share";
+import { decodeGame, encodeGame, isSavedGame, mergeActions, type SavedGame, type SyncMessage } from "../core/sim/share";
 import { nearbyPhoto } from "../core/sim/photos";
 import { describeTrip, planTrip, type Trip } from "../core/sim/travel";
 import type { CellLayer } from "./cellLayer";
@@ -57,12 +58,20 @@ export interface SimHost {
 type View = Role | "both";
 
 const SPEEDS = [1, 2, 5, 10, 30, 60];
-const clientId = Math.random().toString(36).slice(2, 8);
+/** Per tab, and kept across reloads of that tab. */
+const clientId =
+  sessionStorage.getItem("geo-game-helper:sim-client") ??
+  (() => {
+    const id = Math.random().toString(36).slice(2, 8);
+    sessionStorage.setItem("geo-game-helper:sim-client", id);
+    return id;
+  })();
 let counter = 0;
 
 export function createSim(host: SimHost) {
   const layer = L.layerGroup().addTo(host.map);
-  let game: SavedGame | null = loadJson<SavedGame>("sim") ?? null;
+  const savedGame = loadJson<unknown>("sim");
+  let game: SavedGame | null = isSavedGame(savedGame) ? savedGame : null;
   let s: SimState | null = null;
   let grid: CandidateGrid | null = null;
   let view: View = (sessionStorage.getItem("geo-game-helper:sim-view") as View) || "seeker";
@@ -88,12 +97,30 @@ export function createSim(host: SimHost) {
     if (m.type === "hello") {
       if (game && (m.gameId === "" || m.gameId === game.config.id)) send({ type: "game", game });
     } else if (m.type === "game") {
+      if (!isSavedGame(m.game)) return;
       if (!game) adopt(m.game, "Joined the game from another tab.");
       else if (m.game.config.id === game.config.id) merge(m.game.actions);
     } else if (m.type === "action" && game && m.gameId === game.config.id) {
-      merge([m.action]);
+      if (isSavedGame({ config: game.config, actions: [m.action] })) merge([m.action]);
+    } else if (m.type === "heartbeat" && game && m.gameId === game.config.id) {
+      peers.set(m.clientId, Date.now());
     }
   });
+
+  // One tab runs the automation (computer hider, zone lock, endgame): the
+  // lowest client id among tabs heard from in the last few seconds.
+  const peers = new Map<string, number>();
+  setInterval(() => {
+    if (game) send({ type: "heartbeat", gameId: game.config.id, clientId });
+  }, 1500);
+  function isAutomationHost(): boolean {
+    const cutoff = Date.now() - 5000;
+    for (const [id, seen] of peers) {
+      if (seen < cutoff) peers.delete(id);
+      else if (id < clientId) return false;
+    }
+    return true;
+  }
   send({ type: "hello", gameId: game?.config.id ?? "" });
 
   function merge(actions: Action[]) {
@@ -273,7 +300,7 @@ export function createSim(host: SimHost) {
     if (clock) clock.textContent = clockText(t);
     drawLayer();
 
-    if (s.foundAt !== undefined) return;
+    if (s.foundAt !== undefined || !isAutomationHost()) return;
     const ctx = botContext();
     // The computer hider.
     if (game.config.hider === "computer" && ctx && !busy) {
@@ -580,9 +607,11 @@ export function createSim(host: SimHost) {
     return el(
       "div",
       { class: "photo" },
-      pa.image ? el("img", { src: pa.image, alt: "Hider's photo", referrerpolicy: "no-referrer" }) : null,
+      safeUrl(pa.image, true) ? el("img", { src: safeUrl(pa.image, true), alt: "Hider's photo", referrerpolicy: "no-referrer" }) : null,
       pa.note ? el("div", { class: "muted" }, pa.note) : null,
-      pa.credit ? el("a", { class: "muted", href: pa.credit.url, target: "_blank" }, `Photo: ${pa.credit.title} (Wikimedia Commons)`) : null,
+      pa.credit && safeUrl(pa.credit.url)
+        ? el("a", { class: "muted", href: safeUrl(pa.credit.url), target: "_blank", rel: "noopener noreferrer" }, `Photo: ${pa.credit.title} (Wikimedia Commons)`)
+        : null,
     );
   }
 
@@ -811,12 +840,12 @@ export function createSim(host: SimHost) {
           value: photoDraft.note ?? "",
           onchange: (e: Event) => (photoDraft.note = (e.target as HTMLInputElement).value || undefined),
         }),
-        photoDraft.image ? el("div", { class: "photo" }, el("img", { src: photoDraft.image, alt: "Preview" })) : null,
+        safeUrl(photoDraft.image, true) ? el("div", { class: "photo" }, el("img", { src: safeUrl(photoDraft.image, true), alt: "Preview" })) : null,
         el(
           "button",
           {
             class: "primary",
-            disabled: !photoDraft.image,
+            disabled: !safeUrl(photoDraft.image, true),
             onclick: () => {
               if (dispatch({ type: "answer", qid: q.id, answer: null, photo: { ...photoDraft } }, "hider") === null) photoDraft = {};
             },

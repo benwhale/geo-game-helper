@@ -57,6 +57,8 @@ export interface AskedQuestion {
   question?: Question;
   /** For photo questions: what to photograph. */
   photo?: string;
+  /** For thermometers: how far the seekers must travel, metres. */
+  distanceM?: number;
 }
 
 export interface PhotoAnswer {
@@ -144,6 +146,27 @@ export interface SimState {
   log: LogEntry[];
   /** Actions the rules did not allow, with the reason (for debugging). */
   rejected: { id: string; reason: string }[];
+}
+
+/** Only https: links, and https: or data:image/ images, come out of shared games. */
+export function safeUrl(u: unknown, allowDataImage = false): string | undefined {
+  if (typeof u !== "string") return undefined;
+  if (allowDataImage && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(u)) return u;
+  try {
+    return new URL(u).protocol === "https:" ? u : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function sanitizePhoto(p: PhotoAnswer | undefined): PhotoAnswer | undefined {
+  if (!p) return undefined;
+  const url = safeUrl(p.credit?.url);
+  return {
+    image: safeUrl(p.image, true),
+    note: typeof p.note === "string" ? p.note.slice(0, 500) : undefined,
+    credit: url ? { title: String(p.credit?.title ?? "").slice(0, 200), url } : undefined,
+  };
 }
 
 export const hideEnd = (c: SimConfig) => c.startTime + c.hidingMin * 60;
@@ -338,6 +361,8 @@ function applyAction(s: SimState, a: Action): void {
     case "thermometerEnd": {
       const q = s.questions.find((x) => x.id === a.qid);
       must(q && q.status === "travelling" && q.question?.type === "thermometer", "No thermometer in progress");
+      const from = (q!.question as Extract<Question, { type: "thermometer" }>).from;
+      must(haversine(from, a.to) >= (q!.distanceM ?? 0) * 0.98, "The seekers haven't travelled far enough yet");
       q!.question = { ...(q!.question as Extract<Question, { type: "thermometer" }>), to: a.to };
       q!.status = "pending";
       q!.deadline = t + answerLimitMin("thermometer", s.config.size) * 60;
@@ -351,7 +376,7 @@ function applyAction(s: SimState, a: Action): void {
       q!.answeredAt = t;
       q!.answer = a.answer;
       q!.hiderValue = a.hiderValue;
-      q!.photoAnswer = a.photo;
+      q!.photoAnswer = sanitizePhoto(a.photo);
       log(`Hider answered ${q!.label}${q!.category === "photo" ? " with a photo" : `: ${a.answer ?? "not in reach"}`}`);
       const rule = drawRule(s.config.ruleset, q!.category, isPositive(a.answer));
       const cards = draw(s, rule.draw);
@@ -486,33 +511,36 @@ export function compareActions(a: Action, b: Action): number {
   return a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
+/**
+ * Apply an action all or nothing: it runs on a copy, which replaces the
+ * state only if every rule passed. Returns the rejection reason, if any.
+ */
+function applyAtomic(s: SimState, a: Action): { state: SimState; error: string | null } {
+  const copy = structuredClone(s);
+  try {
+    applyAction(copy, a);
+    return { state: copy, error: null };
+  } catch (e) {
+    // Malformed actions (from a damaged code or a peer) are rejected too.
+    const reason = e instanceof Reject ? e.message : `Invalid action: ${(e as Error).message}`;
+    s.rejected.push({ id: String(a.id), reason });
+    return { state: s, error: reason };
+  }
+}
+
 /** Rebuild the game state from its config and actions (sorted by time). */
 export function replay(config: SimConfig, actions: Action[]): SimState {
-  const s = initialState(config);
-  for (const a of [...actions].sort(compareActions)) {
-    try {
-      applyAction(s, a);
-    } catch (e) {
-      if (e instanceof Reject) s.rejected.push({ id: a.id, reason: e.message });
-      else throw e;
-    }
-  }
+  let s = initialState(config);
+  for (const a of [...actions].sort(compareActions)) s = applyAtomic(s, a).state;
   return s;
 }
 
 /** Apply one more action on top of a state (must not be earlier than the last). */
-export function step(s: SimState, a: Action): string | null {
-  try {
-    applyAction(s, a);
-    return null;
-  } catch (e) {
-    if (e instanceof Reject) return e.message;
-    throw e;
-  }
+export function step(s: SimState, a: Action): { state: SimState; error: string | null } {
+  return applyAtomic(s, a);
 }
 
 /** Check an action against the rules without changing anything. */
 export function validate(config: SimConfig, actions: Action[], a: Action): string | null {
-  const s = replay(config, actions);
-  return step(s, a);
+  return step(replay(config, actions), a).error;
 }
