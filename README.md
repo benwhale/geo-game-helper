@@ -1,1 +1,89 @@
 # geo-game-helper
+
+A browser tool for *Jet Lag: The Game* style Hide + Seek played on public
+transport. Give it a GTFS timetable, a start point and a start time, and it
+works out:
+
+* **Hider:** every station you can reach by the end of the hiding period
+  (public transport plus walking), the journey to get there, how long the
+  seekers would take to follow, and how hard each hiding zone is to narrow
+  down with questions.
+* **Seeker:** every hiding zone the hider could have reached, shrinking as
+  you enter the answers to radar, thermometer, measuring, matching, tentacle
+  and transit line questions.
+* **Hider helper:** the honest answer to a seeker's question for where you
+  are hiding.
+
+Everything runs in the browser. Nothing is uploaded anywhere. The last
+timetable, settings and questions are kept in the browser so a refresh mid-
+game does not lose anything.
+
+## Using it
+
+```sh
+npm install
+npm run dev      # open the printed URL
+npm test
+npm run build    # static site in dist/
+```
+
+1. Download a GTFS zip for the game area (Transitland or the Mobility
+   Database list feeds for most cities and many countries, and see UK
+   timetables below) and load it. You can load several at once.
+2. Pick the game size, date, start time and start point, then
+   **Calculate reachable zones**.
+3. Optionally **Load from OpenStreetMap** to fetch museums, parks, hospitals
+   and the other places that matching, measuring and tentacle questions use.
+   You can also load a GeoJSON file of points with a `category` property
+   (`museum`, `park`, `hospital`, ... see `src/core/poi.ts`).
+4. Switch between **I'm hiding** and **I'm seeking**.
+
+## UK timetables
+
+UK games are the priority. Useful sources (check each licence; most are the
+Open Government Licence):
+
+| Area | Source | Format |
+|---|---|---|
+| England buses (and trams that report to it) | [Bus Open Data Service](https://data.bus-data.dft.gov.uk/timetable/download/), updated daily | GTFS download available |
+| Great Britain rail | National Rail timetable from the [Rail Data Marketplace](https://raildata.org.uk) / Network Rail | CIF, convert with [UK2GTFS](https://itsleeds.github.io/UK2GTFS/) or [ATOCCIF2GTFS](https://github.com/odileeds/ATOCCIF2GTFS) |
+| Scotland and Wales buses | [Traveline National Dataset](https://www.data.gov.uk/dataset/traveline-national-dataset) | TransXChange, convert with UK2GTFS |
+| Greater Manchester buses and Metrolink | [TfGM GTFS](https://www.data.gov.uk/dataset/gm-public-transport-schedules-gtfs) | GTFS |
+| Historical GB snapshots | [UBDC timetable archive](https://ubdc.ac.uk/news/an-open-access-public-transport-timetable-archive-for-great-britain) | GTFS and TransXChange |
+
+National feeds are far too big for a browser, so trim them to the game
+area and dates first. This streams the zip, so multi-gigabyte files are fine:
+
+```sh
+# 25 km either side of central London, for a Saturday game
+npm run trim -- england_gtfs.zip london.zip --around 51.5074,-0.1278,25 --from 2026-12-12
+# or an explicit box: west,south,east,north
+npm run trim -- rail_gtfs.zip rail-se.zip --bbox -1.0,51.0,0.8,52.0 --from 2026-12-12 --to 2026-12-13
+```
+
+Then load both trimmed zips together (the file picker takes several). Bus
+and rail stops near each other are linked by walking transfers. With
+tens of thousands of bus stops, you will probably want **Hiding zones can be
+at: rail, metro, tram and ferry stations only**, so buses count for getting
+around but zones sit at proper stations, as on the show.
+
+Expert Mode weather questions use live readings from
+[Open-Meteo](https://open-meteo.com), whose free API is for non-commercial
+use. Each location counts towards its rate limits, so readings are thinned
+to one per 2 km (8 km in large games).
+
+## How it works
+
+See [docs/design.md](docs/design.md) for the design, and
+[docs/research.md](docs/research.md) for notes on the Jet Lag game rules
+(including the new Expert Mode season) and other games this could help with.
+
+* `src/core/gtfs.ts`: GTFS parsing, service calendars, frequencies.
+* `src/core/router.ts`: Connection Scan Algorithm earliest-arrival routing
+  with walking access and transfers, plus journey reconstruction.
+* `src/core/candidates.ts`: the candidate area as a grid of cells over all
+  hiding zones.
+* `src/core/questions.ts`: each question type as a predicate on a point.
+* `src/core/difficulty.ts`: a simulated greedy seeker that scores each zone.
+* `src/core/trim.ts`, `scripts/trim-gtfs.ts`: streaming GTFS trimmer.
+* `src/ui/`: the Leaflet map and panels.

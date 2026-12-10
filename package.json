@@ -1,0 +1,26 @@
+{
+  "name": "geo-game-helper",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Transit reachability and question solver for Jet Lag style hide and seek",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "trim": "tsx scripts/trim-gtfs.ts"
+  },
+  "dependencies": {
+    "fflate": "^0.8.4",
+    "leaflet": "^1.9.4"
+  },
+  "devDependencies": {
+    "@types/leaflet": "^1.9.23",
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}

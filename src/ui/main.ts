@@ -1,0 +1,1089 @@
+import L from "leaflet";
+import "leaflet/dist/leaflet.css";
+import "./style.css";
+
+import { applyQuestion, CandidateGrid, type Zone } from "../core/candidates";
+import { scoreZones, type ZoneDifficulty } from "../core/difficulty";
+import { gtfsFeatureSets, isNonBusStation, type FeatureSet } from "../core/features";
+import { effectivePreset, formatDistance, PRESETS, RULESETS, type GameSize, type Ruleset } from "../core/game";
+import { bboxOf, MILE_M, type LatLon } from "../core/geo";
+import {
+  buildTimetable,
+  formatDuration,
+  formatTime,
+  loadGtfsZip,
+  mergeFeeds,
+  type GtfsFeed,
+  type Timetable,
+} from "../core/gtfs";
+import { featureSetsFromGeoJson, fetchPois } from "../core/poi";
+import {
+  describeQuestion,
+  MissingFeaturesError,
+  type Question,
+} from "../core/questions";
+import { DEFAULT_WALK, journeyTo, reach, reachableStations, type ReachResult } from "../core/router";
+import { COMPASS, photoTarget, rollPhoto, type Compass, type PhotoRoll } from "../core/photo";
+import { CellLayer } from "./cellLayer";
+import { el, field, options } from "./dom";
+import { questionForm } from "./questionForm";
+import { loadFile, loadJson, saveFile, saveJson } from "./store";
+
+// ---------------------------------------------------------------- state
+
+interface Settings {
+  size: GameSize;
+  date: string; // YYYY-MM-DD
+  time: string; // HH:MM
+  hidingMin: number;
+  zoneRadiusM: number;
+  origin: LatLon | null;
+  walkKmh: number;
+  maxAccessM: number;
+  transferSlackS: number;
+  /** How long after the hiding period to compute seeker travel times. */
+  seekerHorizonMin: number;
+  /** Which stations can be the centre of a hiding zone. */
+  zoneStations: "all" | "non-bus";
+  ruleset: Ruleset;
+}
+
+const today = new Date();
+const pad = (n: number) => String(n).padStart(2, "0");
+const defaults: Settings = {
+  size: "medium",
+  date: `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`,
+  time: `${pad(today.getHours())}:${pad(Math.floor(today.getMinutes() / 5) * 5)}`,
+  hidingMin: PRESETS.medium.hidingPeriodMin,
+  zoneRadiusM: PRESETS.medium.zoneRadiusM,
+  origin: null,
+  walkKmh: 4.8,
+  maxAccessM: DEFAULT_WALK.maxAccessM,
+  transferSlackS: DEFAULT_WALK.transferSlack,
+  seekerHorizonMin: 240,
+  zoneStations: "all",
+  ruleset: "standard",
+};
+
+export interface AppState {
+  settings: Settings;
+  tab: "hider" | "seeker";
+  feed: GtfsFeed | null;
+  feedName: string;
+  tt: Timetable | null;
+  sets: Map<string, FeatureSet>;
+  result: ReachResult | null;
+  zones: Zone[];
+  grid: CandidateGrid | null;
+  difficulty: ZoneDifficulty[] | null;
+  seekerEta: Float64Array | null;
+  questions: Question[];
+  questionErrors: Map<number, string>;
+  selected: number | null;
+  hiderSort: "arrival" | "difficulty" | "eta";
+  status: string;
+  error: boolean;
+  lastPoint: LatLon | null;
+  photoRoll: PhotoRoll;
+}
+
+const state: AppState = {
+  settings: { ...defaults, ...loadJson<Partial<Settings>>("settings") },
+  tab: loadJson<"hider" | "seeker">("tab") ?? "hider",
+  feed: null,
+  feedName: "",
+  tt: null,
+  sets: new Map(),
+  result: null,
+  zones: [],
+  grid: null,
+  difficulty: null,
+  seekerEta: null,
+  questions: loadJson<Question[]>("questions") ?? [],
+  questionErrors: new Map(),
+  selected: null,
+  hiderSort: "difficulty",
+  status: "",
+  error: false,
+  lastPoint: null,
+  photoRoll: { direction: "N", distanceFt: 200, facing: "N" },
+};
+
+const persist = () => {
+  saveJson("settings", state.settings);
+  saveJson("questions", state.questions);
+  saveJson("tab", state.tab);
+};
+
+function setStatus(msg: string, error = false) {
+  state.status = msg;
+  state.error = error;
+  const s = document.getElementById("status");
+  if (s) {
+    s.textContent = msg;
+    s.className = error ? "status error" : "status";
+  }
+}
+
+const nextFrame = () => new Promise((r) => setTimeout(r, 20));
+
+// ---------------------------------------------------------------- map
+
+const map = L.map("map", { preferCanvas: true }).setView([48.5, 7], 5);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+}).addTo(map);
+const renderer = L.canvas({ padding: 0.3 });
+const zoneLayer = L.layerGroup().addTo(map);
+const cellLayer = new CellLayer("#0b6bcb").addTo(map);
+const questionLayer = L.layerGroup().addTo(map);
+const markerLayer = L.layerGroup().addTo(map);
+
+let pickCallback: ((p: LatLon) => void) | null = null;
+
+function pickOnMap(prompt: string, cb: (p: LatLon) => void) {
+  pickCallback = cb;
+  document.body.classList.add("picking");
+  setStatus(prompt);
+}
+
+map.on("click", (e: L.LeafletMouseEvent) => {
+  const p = { lat: e.latlng.lat, lon: e.latlng.lng };
+  state.lastPoint = p;
+  if (pickCallback) {
+    const cb = pickCallback;
+    pickCallback = null;
+    document.body.classList.remove("picking");
+    setStatus("");
+    cb(p);
+  }
+});
+
+function locate(cb: (p: LatLon) => void) {
+  if (!navigator.geolocation) return setStatus("This browser has no location access", true);
+  setStatus("Finding your location...");
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      setStatus("");
+      cb({ lat: pos.coords.latitude, lon: pos.coords.longitude });
+    },
+    (err) => setStatus(`Location failed: ${err.message}`, true),
+    { enableHighAccuracy: true, timeout: 15000 },
+  );
+}
+
+const helpers = { pick: pickOnMap, locate, stationSet: () => stationSetKey() };
+
+/** Colour from green (easy to find) to purple (hard). t in [0, 1]. */
+function ramp(t: number): string {
+  const stops = [
+    [26, 152, 80],
+    [254, 224, 139],
+    [244, 109, 67],
+    [118, 42, 131],
+  ];
+  const x = Math.max(0, Math.min(1, t)) * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(x));
+  const f = x - i;
+  const c = stops[i].map((v, k) => Math.round(v + (stops[i + 1][k] - v) * f));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+
+/** Hiding difficulty in [0, 1]: zones left to search dominate, questions break ties. */
+function difficultyValue(d: ZoneDifficulty, maxTied: number, maxQ: number): number {
+  const tied = maxTied > 1 ? Math.log(d.tiedWith) / Math.log(maxTied) : 0;
+  const q = maxQ > 0 ? d.questions / maxQ : 0;
+  return 0.75 * tied + 0.25 * q;
+}
+
+function difficultyStats() {
+  const d = state.difficulty;
+  if (!d) return null;
+  let maxTied = 1,
+    maxQ = 0;
+  for (const x of d) {
+    maxTied = Math.max(maxTied, x.tiedWith);
+    maxQ = Math.max(maxQ, x.questions);
+  }
+  return { maxTied, maxQ };
+}
+
+function drawMap() {
+  zoneLayer.clearLayers();
+  questionLayer.clearLayers();
+  markerLayer.clearLayers();
+  const s = state.settings;
+  if (s.origin) {
+    L.circleMarker([s.origin.lat, s.origin.lon], {
+      radius: 7,
+      color: "#000",
+      weight: 2,
+      fillColor: "#ffd60a",
+      fillOpacity: 1,
+      renderer,
+    })
+      .bindTooltip("Hider start")
+      .addTo(markerLayer);
+  }
+  const stats = difficultyStats();
+  if (state.tab === "hider") {
+    cellLayer.setGrid(null);
+    const start = state.result?.startTime ?? 0;
+    const end = state.result?.endTime ?? 1;
+    state.zones.forEach((z, i) => {
+      const color =
+        state.difficulty && stats
+          ? ramp(difficultyValue(state.difficulty[i], stats.maxTied, stats.maxQ))
+          : ramp(1 - (z.arrival - start) / Math.max(1, end - start));
+      const circle = L.circle([z.lat, z.lon], {
+        radius: z.radiusM,
+        color,
+        weight: state.selected === i ? 3 : 1,
+        fillColor: color,
+        fillOpacity: state.selected === i ? 0.5 : 0.25,
+        renderer,
+      });
+      circle.bindTooltip(z.name);
+      circle.on("click", (e) => {
+        if (pickCallback) return;
+        L.DomEvent.stopPropagation(e);
+        selectZone(i);
+      });
+      circle.addTo(zoneLayer);
+    });
+    if (state.selected !== null && RULESETS[s.ruleset].photos) {
+      const z = state.zones[state.selected];
+      const { stand, ahead } = photoTarget(z, state.photoRoll);
+      L.polyline(
+        [
+          [z.lat, z.lon],
+          [stand.lat, stand.lon],
+        ],
+        { color: "#555", weight: 1.5, dashArray: "4 4", renderer },
+      ).addTo(markerLayer);
+      L.polyline(
+        [
+          [stand.lat, stand.lon],
+          [ahead.lat, ahead.lon],
+        ],
+        { color: "#c0262d", weight: 3, renderer },
+      ).addTo(markerLayer);
+      L.circleMarker([stand.lat, stand.lon], { radius: 6, color: "#c0262d", fillColor: "#fff", fillOpacity: 1, renderer })
+        .bindTooltip(`Photo spot, facing ${state.photoRoll.facing}`)
+        .addTo(markerLayer);
+    }
+  } else {
+    cellLayer.setGrid(state.grid);
+    const frac = state.grid?.zoneAliveFraction();
+    state.zones.forEach((z, i) => {
+      if (frac && frac[i] === 0) return;
+      const circle = L.circle([z.lat, z.lon], {
+        radius: z.radiusM,
+        color: state.selected === i ? "#c0262d" : "#0b6bcb",
+        weight: state.selected === i ? 3 : 0.7,
+        fill: false,
+        renderer,
+      });
+      circle.bindTooltip(`${z.name}${frac ? ` (${Math.round(frac[i] * 100)}% left)` : ""}`);
+      circle.on("click", (e) => {
+        if (pickCallback) return;
+        L.DomEvent.stopPropagation(e);
+        selectZone(i);
+      });
+      circle.addTo(zoneLayer);
+    });
+    drawQuestions();
+  }
+}
+
+function drawQuestions() {
+  state.questions.forEach((q, i) => {
+    const tip = `${i + 1}. ${describeQuestion(q, state.sets, formatDistance)}`;
+    const dot = (p: LatLon, color = "#c0262d") =>
+      L.circleMarker([p.lat, p.lon], { radius: 5, color, fillColor: color, fillOpacity: 1, renderer })
+        .bindTooltip(tip)
+        .addTo(questionLayer);
+    switch (q.type) {
+      case "radar":
+      case "tentacles":
+        dot(q.seeker);
+        L.circle([q.seeker.lat, q.seeker.lon], {
+          radius: q.radiusM,
+          color: "#c0262d",
+          weight: 1.5,
+          dashArray: "6 4",
+          fill: false,
+          renderer,
+        })
+          .bindTooltip(tip)
+          .addTo(questionLayer);
+        break;
+      case "thermometer":
+        dot(q.from, "#2f6fdb");
+        dot(q.to, "#c0262d");
+        L.polyline(
+          [
+            [q.from.lat, q.from.lon],
+            [q.to.lat, q.to.lon],
+          ],
+          { color: "#c0262d", weight: 2, renderer },
+        ).addTo(questionLayer);
+        break;
+      case "measuring":
+      case "matching":
+        dot(q.seeker);
+        break;
+      case "transit-line":
+        break;
+    }
+  });
+}
+
+// ---------------------------------------------------------------- computation
+
+function serviceDate(): string {
+  return state.settings.date.replace(/-/g, "");
+}
+
+function startSeconds(): number {
+  const [h, m] = state.settings.time.split(":").map(Number);
+  return h * 3600 + m * 60;
+}
+
+function walkOpts() {
+  const s = state.settings;
+  return {
+    ...DEFAULT_WALK,
+    speed: s.walkKmh / 3.6,
+    maxAccessM: s.maxAccessM,
+    transferSlack: s.transferSlackS,
+  };
+}
+
+async function loadFeeds(files: { name: string; data: Uint8Array }[], store: boolean) {
+  const names = files.map((f) => f.name).join(", ");
+  setStatus(`Reading ${names}...`);
+  await nextFrame();
+  try {
+    const feeds = files.map((f) => {
+      try {
+        return loadGtfsZip(f.data);
+      } catch (e) {
+        throw new Error(`${f.name}: ${(e as Error).message}`);
+      }
+    });
+    const feed = mergeFeeds(feeds);
+    state.feed = feed;
+    state.feedName = names;
+    state.tt = null;
+    for (const key of ["station", "rail-station"]) state.sets.delete(key);
+    for (const s of gtfsFeatureSets(feed)) state.sets.set(s.key, s);
+    if (store) await saveFile("gtfs", { name: names, files });
+    const range = feed.dateRange
+      ? ` Services run ${fmtDate(feed.dateRange[0])} to ${fmtDate(feed.dateRange[1])}.`
+      : "";
+    setStatus(`Loaded ${names}: ${feed.stations.length} stations, ${feed.routes.length} routes.${range}`);
+    const bb = bboxOf(feed.stations);
+    if (Number.isFinite(bb.minLat) && !state.settings.origin) {
+      map.fitBounds([
+        [bb.minLat, bb.minLon],
+        [bb.maxLat, bb.maxLon],
+      ]);
+    }
+  } catch (e) {
+    setStatus(`Could not read ${(e as Error).message}`, true);
+  }
+  render();
+}
+
+const fmtDate = (d: string) => `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`;
+
+async function calculate() {
+  const s = state.settings;
+  if (!state.feed) return setStatus("Load a GTFS timetable first", true);
+  if (!s.origin) return setStatus("Set the hider's start point on the map first", true);
+  setStatus("Building the timetable for that day...");
+  await nextFrame();
+  if (!state.tt || state.tt.date !== serviceDate()) state.tt = buildTimetable(state.feed, serviceDate());
+  if (state.tt.length === 0) {
+    setStatus(`No services run on ${s.date} in this timetable. Pick another date.`, true);
+    return;
+  }
+  setStatus("Finding everywhere the hider can reach...");
+  await nextFrame();
+  const t0 = startSeconds();
+  const hideEnd = t0 + s.hidingMin * 60;
+  const r = reach(state.tt, s.origin, t0, hideEnd, walkOpts());
+  state.result = r;
+  const eligible = (st: number) => s.zoneStations === "all" || isNonBusStation(state.feed!, st);
+  state.zones = reachableStations(r)
+    .filter(({ station }) => eligible(station))
+    .map(({ station, arrival }) => {
+    const st = state.feed!.stations[station];
+    return { station, name: st.name, lat: st.lat, lon: st.lon, radiusM: s.zoneRadiusM, arrival };
+  });
+  state.selected = null;
+  // Seekers set off from the same start when the hiding period ends.
+  const seek = reach(state.tt, s.origin, hideEnd, hideEnd + s.seekerHorizonMin * 60, walkOpts());
+  state.seekerEta = Float64Array.from(state.zones, (z) => seek.stationArrival[z.station]);
+  state.grid = new CandidateGrid(state.zones);
+  const bb = bboxOf([s.origin, ...state.zones], s.zoneRadiusM);
+  map.fitBounds([
+    [bb.minLat, bb.minLon],
+    [bb.maxLat, bb.maxLon],
+  ]);
+  applyQuestions();
+  persist();
+  render();
+  if (!state.zones.length) {
+    setStatus(
+      s.zoneStations === "non-bus"
+        ? "No rail, metro, tram or ferry stations are reachable. Load a rail feed, or allow any stop."
+        : "Nothing is reachable. Check the date, time and start point.",
+      true,
+    );
+    return;
+  }
+  setStatus(`${state.zones.length} hiding zones reachable by ${formatTime(hideEnd)}. Scoring them...`);
+  await nextFrame();
+  scoreDifficulty();
+}
+
+function scoreDifficulty() {
+  if (!state.zones.length || !state.settings.origin) return;
+  const t = performance.now();
+  state.difficulty = scoreZones(
+    state.zones,
+    state.settings.origin,
+    {
+      ...effectivePreset(state.settings.size, state.settings.ruleset),
+      stationSet: stationSetKey(),
+    },
+    state.sets,
+  );
+  setStatus(
+    `${state.zones.length} hiding zones reachable. Difficulty scored in ${Math.round(performance.now() - t)} ms.`,
+  );
+  render();
+}
+
+/** Which stations the seekers' own station comes from for name length. */
+function stationSetKey(): string {
+  return state.settings.zoneStations === "non-bus" && state.sets.has("nonbus-station") ? "nonbus-station" : "station";
+}
+
+function applyQuestions() {
+  state.questionErrors.clear();
+  const g = state.grid;
+  if (!g) return;
+  g.reset();
+  state.questions.forEach((q, i) => {
+    try {
+      applyQuestion(g, q, state.sets);
+    } catch (e) {
+      state.questionErrors.set(
+        i,
+        e instanceof MissingFeaturesError
+          ? `Needs ${e.subject} places: load places first`
+          : (e as Error).message,
+      );
+    }
+  });
+}
+
+async function loadPlaces() {
+  const pts: LatLon[] = state.zones.length ? state.zones : (state.feed?.stations ?? []);
+  if (!pts.length) return setStatus("Calculate reachable zones first", true);
+  const large = state.settings.size === "large";
+  try {
+    const { sets, failed } = await fetchPois(pts, {
+      padM: large ? 15 * MILE_M : 3 * MILE_M,
+      sparsePadM: large ? 60 * MILE_M : 40 * MILE_M,
+      onProgress: (done, total) => setStatus(`Fetching places from OpenStreetMap (${done + 1} of ${total})...`),
+    });
+    for (const s of sets) state.sets.set(s.key, s);
+    const n = sets.reduce((a, s) => a + s.features.length, 0);
+    setStatus(
+      `Loaded ${n} places.` +
+        (failed.length ? ` Could not fetch: ${failed.map((f) => f.key).join(", ")} (try again later).` : ""),
+      failed.length > 0,
+    );
+    applyQuestions();
+    scoreDifficulty();
+  } catch (e) {
+    setStatus(`Fetching places failed: ${(e as Error).message}`, true);
+  }
+  render();
+}
+
+async function loadPlacesFile(file: File) {
+  try {
+    const sets = featureSetsFromGeoJson(JSON.parse(await file.text()));
+    for (const s of sets) state.sets.set(s.key, s);
+    setStatus(`Loaded ${sets.reduce((a, s) => a + s.features.length, 0)} places from ${file.name}.`);
+    applyQuestions();
+    scoreDifficulty();
+  } catch (e) {
+    setStatus(`Could not read ${file.name}: ${(e as Error).message}`, true);
+  }
+  render();
+}
+
+function selectZone(i: number | null) {
+  state.selected = i;
+  render();
+  if (i !== null) {
+    const z = state.zones[i];
+    if (!map.getBounds().contains([z.lat, z.lon])) map.panTo([z.lat, z.lon]);
+    document.querySelector(".list li.selected")?.scrollIntoView({ block: "nearest" });
+  }
+}
+
+// ---------------------------------------------------------------- panel
+
+const panel = document.getElementById("panel")!;
+
+function setupSection(): HTMLElement {
+  const s = state.settings;
+  const update = (patch: Partial<Settings>) => {
+    Object.assign(state.settings, patch);
+    persist();
+  };
+  const num = (value: number, onChange: (v: number) => void, step = "1") =>
+    el("input", {
+      type: "number",
+      value: String(value),
+      step,
+      onchange: (e: Event) => onChange(Number((e.target as HTMLInputElement).value)),
+    });
+
+  return el(
+    "div",
+    {},
+    el("h2", {}, "1. Timetable"),
+    el(
+      "div",
+      { class: "muted" },
+      "Load a GTFS zip for the game area. Most cities publish one: search ",
+      el("a", { href: "https://www.transit.land/operators", target: "_blank" }, "Transitland"),
+      " or the ",
+      el("a", { href: "https://mobilitydatabase.org", target: "_blank" }, "Mobility Database"),
+      ".",
+    ),
+    el("input", {
+      type: "file",
+      accept: ".zip",
+      multiple: true,
+      onchange: async (e: Event) => {
+        const list = [...((e.target as HTMLInputElement).files ?? [])];
+        if (!list.length) return;
+        const files = await Promise.all(list.map(async (f) => ({ name: f.name, data: new Uint8Array(await f.arrayBuffer()) })));
+        await loadFeeds(files, true);
+      },
+    }),
+    el("div", { class: "muted" }, "You can pick several zips, such as a bus feed and a rail feed. Big national feeds: trim them first (see the README)."),
+    state.feed ? el("div", { class: "muted" }, `Using ${state.feedName}`) : null,
+
+    el("h2", {}, "2. Game"),
+    field(
+      "Game size",
+      el(
+        "select",
+        {
+          onchange: (e: Event) => {
+            const size = (e.target as HTMLSelectElement).value as GameSize;
+            update({
+              size,
+              hidingMin: PRESETS[size].hidingPeriodMin,
+              zoneRadiusM: PRESETS[size].zoneRadiusM,
+            });
+            render();
+          },
+        },
+        options(
+          Object.values(PRESETS).map((p) => ({ value: p.size, label: p.label })),
+          s.size,
+        ),
+      ),
+    ),
+    field(
+      "Rules",
+      el(
+        "select",
+        {
+          onchange: (e: Event) => {
+            update({ ruleset: (e.target as HTMLSelectElement).value as Ruleset });
+            scoreDifficulty();
+            render();
+          },
+        },
+        options(
+          Object.values(RULESETS).map((r) => ({ value: r.key, label: r.label })),
+          s.ruleset,
+        ),
+      ),
+    ),
+    el(
+      "div",
+      { class: "row" },
+      field(
+        "Date",
+        el("input", {
+          type: "date",
+          value: s.date,
+          onchange: (e: Event) => update({ date: (e.target as HTMLInputElement).value }),
+        }),
+      ),
+      field(
+        "Hider leaves at",
+        el("input", {
+          type: "time",
+          value: s.time,
+          onchange: (e: Event) => update({ time: (e.target as HTMLInputElement).value }),
+        }),
+      ),
+    ),
+    el(
+      "div",
+      { class: "row" },
+      field("Hiding period (min)", num(s.hidingMin, (v) => update({ hidingMin: v }))),
+      field("Zone radius (m)", num(Math.round(s.zoneRadiusM), (v) => update({ zoneRadiusM: v }))),
+    ),
+    field(
+      "Hiding zones can be at",
+      el(
+        "select",
+        { onchange: (e: Event) => update({ zoneStations: (e.target as HTMLSelectElement).value as Settings["zoneStations"] }) },
+        options(
+          [
+            { value: "all", label: "Any stop or station" },
+            { value: "non-bus", label: "Rail, metro, tram and ferry stations only" },
+          ],
+          s.zoneStations,
+        ),
+      ),
+    ),
+    el(
+      "div",
+      { class: "pick" },
+      el("code", {}, s.origin ? `Start ${s.origin.lat.toFixed(5)}, ${s.origin.lon.toFixed(5)}` : "Start not set"),
+      el(
+        "button",
+        {
+          onclick: () =>
+            pickOnMap("Click the map where the hider starts", (p) => {
+              update({ origin: p });
+              render();
+            }),
+        },
+        "Pick on map",
+      ),
+      el(
+        "button",
+        {
+          onclick: () =>
+            locate((p) => {
+              update({ origin: p });
+              map.setView([p.lat, p.lon], 13);
+              render();
+            }),
+        },
+        "Here",
+      ),
+    ),
+    el(
+      "details",
+      {},
+      el("summary", { class: "muted" }, "Walking settings"),
+      el(
+        "div",
+        { class: "row" },
+        field("Walk speed (km/h)", num(s.walkKmh, (v) => update({ walkKmh: v }), "0.1")),
+        field("Max walk to first stop (m)", num(s.maxAccessM, (v) => update({ maxAccessM: v }))),
+      ),
+      el(
+        "div",
+        { class: "row" },
+        field("Change time (s)", num(s.transferSlackS, (v) => update({ transferSlackS: v }))),
+        field("Seeker travel horizon (min)", num(s.seekerHorizonMin, (v) => update({ seekerHorizonMin: v }))),
+      ),
+    ),
+    el("div", { style: "margin-top:8px" }, el("button", { class: "primary", onclick: calculate }, "Calculate reachable zones")),
+
+    el("h2", {}, "3. Places (optional)"),
+    el(
+      "div",
+      { class: "muted" },
+      "Museums, parks, hospitals and so on, for matching, measuring and tentacle questions. Stations come from the timetable.",
+    ),
+    el(
+      "div",
+      { class: "row", style: "margin-top:6px" },
+      el("button", { onclick: loadPlaces }, "Load from OpenStreetMap"),
+      el(
+        "label",
+        { style: "margin:0" },
+        el("span", {}, "or GeoJSON file"),
+        el("input", {
+          type: "file",
+          accept: ".json,.geojson",
+          onchange: (e: Event) => {
+            const f = (e.target as HTMLInputElement).files?.[0];
+            if (f) loadPlacesFile(f);
+          },
+        }),
+      ),
+    ),
+    el(
+      "div",
+      { class: "muted" },
+      [...state.sets.values()].map((x) => `${x.label}: ${x.features.length}`).join(" · "),
+    ),
+  );
+}
+
+function journeyCard(i: number): HTMLElement | null {
+  const r = state.result;
+  if (!r) return null;
+  const z = state.zones[i];
+  const stop = r.stationBestStop[z.station];
+  const legs = journeyTo(r, stop);
+  const d = state.difficulty?.[i];
+  const eta = state.seekerEta?.[i];
+  return el(
+    "div",
+    { class: "card" },
+    el("strong", {}, z.name),
+    el(
+      "div",
+      { class: "muted" },
+      `Arrive ${formatTime(z.arrival)}, ${formatDuration(r.endTime - z.arrival)} to spare.`,
+      eta !== undefined && Number.isFinite(eta)
+        ? ` Seekers can reach it by ${formatTime(eta)} at the earliest.`
+        : " Seekers cannot reach it within the travel horizon.",
+    ),
+    el(
+      "ol",
+      { class: "legs" },
+      legs.map((l) =>
+        el(
+          "li",
+          {},
+          l.mode === "walk"
+            ? `${formatTime(l.depart)} walk ${Math.round(l.distM)} m to ${l.to} (${formatDuration(l.arrive - l.depart)})`
+            : `${formatTime(l.depart)} ${l.route} from ${l.from} to ${l.to}, arrive ${formatTime(l.arrive)}`,
+        ),
+      ),
+    ),
+    d
+      ? el(
+          "div",
+          {},
+          el(
+            "div",
+            {},
+            d.tiedWith > 1
+              ? `A seeker asking the best questions is left with ${d.tiedWith} zones to search on foot after ${d.questions} questions.`
+              : `A seeker asking the best questions could single this zone out in ${d.questions} questions.`,
+          ),
+          el(
+            "details",
+            {},
+            el("summary", { class: "muted" }, "Questions in that simulation"),
+            el(
+              "ol",
+              { class: "legs" },
+              d.path.map((p) => el("li", {}, p)),
+            ),
+          ),
+        )
+      : null,
+  );
+}
+
+function photoCard(i: number): HTMLElement {
+  const z = state.zones[i];
+  const r = state.photoRoll;
+  const compass = (value: Compass, set: (c: Compass) => void) =>
+    el(
+      "select",
+      { onchange: (e: Event) => (set((e.target as HTMLSelectElement).value as Compass), render()) },
+      options(
+        COMPASS.map((c) => ({ value: c, label: c })),
+        value,
+      ),
+    );
+  const { stand } = photoTarget(z, r);
+  return el(
+    "div",
+    { class: "card" },
+    el("strong", {}, "Photo of a random location"),
+    el("div", { class: "muted" }, `Enter what the card rolled, or roll here. The spot is marked on the map from ${z.name}.`),
+    el(
+      "div",
+      { class: "row" },
+      field("Direction", compass(r.direction, (c) => (r.direction = c))),
+      field(
+        "Distance (ft)",
+        el("input", {
+          type: "number",
+          step: "50",
+          value: String(r.distanceFt),
+          onchange: (e: Event) => ((r.distanceFt = Number((e.target as HTMLInputElement).value)), render()),
+        }),
+      ),
+      field("Facing", compass(r.facing, (c) => (r.facing = c))),
+    ),
+    el(
+      "div",
+      { class: "pick" },
+      el("code", {}, `Stand at ${stand.lat.toFixed(5)}, ${stand.lon.toFixed(5)}`),
+      el(
+        "button",
+        {
+          onclick: () => {
+            state.photoRoll = rollPhoto(z.radiusM);
+            render();
+          },
+        },
+        "Roll",
+      ),
+    ),
+  );
+}
+
+function hiderSection(): HTMLElement {
+  if (!state.result) {
+    return el("div", { class: "muted" }, "Set up the game above and calculate to see your hiding options.");
+  }
+  const stats = difficultyStats();
+  const idx = state.zones.map((_, i) => i);
+  const sortKey = {
+    arrival: (i: number) => state.zones[i].arrival,
+    difficulty: (i: number) =>
+      state.difficulty && stats ? -difficultyValue(state.difficulty[i], stats.maxTied, stats.maxQ) : 0,
+    eta: (i: number) => -(state.seekerEta?.[i] ?? 0),
+  }[state.hiderSort];
+  idx.sort((a, b) => sortKey(a) - sortKey(b));
+  const shown = idx.slice(0, 300);
+
+  return el(
+    "div",
+    {},
+    el(
+      "div",
+      { class: "legend" },
+      "Easy to find",
+      el("i", { style: `background: linear-gradient(90deg, ${ramp(0)}, ${ramp(0.5)}, ${ramp(1)})` }),
+      "Hard to find",
+    ),
+    field(
+      "Sort hiding zones by",
+      el(
+        "select",
+        {
+          onchange: (e: Event) => {
+            state.hiderSort = (e.target as HTMLSelectElement).value as AppState["hiderSort"];
+            render();
+          },
+        },
+        options(
+          [
+            { value: "difficulty", label: "Hardest to narrow down" },
+            { value: "eta", label: "Furthest for the seekers" },
+            { value: "arrival", label: "Earliest arrival" },
+          ],
+          state.hiderSort,
+        ),
+      ),
+    ),
+    state.selected !== null ? journeyCard(state.selected) : null,
+    state.selected !== null && RULESETS[state.settings.ruleset].photos ? photoCard(state.selected) : null,
+    el(
+      "ul",
+      { class: "list" },
+      shown.map((i) => {
+        const z = state.zones[i];
+        const d = state.difficulty?.[i];
+        const eta = state.seekerEta?.[i];
+        return el(
+          "li",
+          { class: state.selected === i ? "selected" : "", onclick: () => selectZone(i) },
+          el("div", {}, z.name),
+          el(
+            "div",
+            { class: "meta" },
+            `Arrive ${formatTime(z.arrival)}`,
+            eta !== undefined && Number.isFinite(eta) ? ` · seekers ${formatTime(eta)}` : " · seekers can't reach",
+            d ? ` · ${d.tiedWith > 1 ? `${d.tiedWith} zones left` : "isolated"} after ${d.questions} Qs` : "",
+          ),
+        );
+      }),
+    ),
+    idx.length > shown.length ? el("div", { class: "muted" }, `Showing 300 of ${idx.length}.`) : null,
+    el("h2", {}, "Answer a question"),
+    el("div", { class: "muted" }, "Work out the honest answer for where you are hiding."),
+    questionForm(state, "answer", () => render(), helpers),
+  );
+}
+
+function seekerSection(): HTMLElement {
+  if (!state.result || !state.grid) {
+    return el("div", { class: "muted" }, "Enter the hider's start point and time above, then calculate.");
+  }
+  const frac = state.grid.zoneAliveFraction();
+  const zonesLeft = [...frac].filter((f) => f > 0).length;
+  const remaining = state.zones
+    .map((z, i) => ({ z, i, f: frac[i] }))
+    .filter((x) => x.f > 0)
+    .sort((a, b) => b.f - a.f || a.z.arrival - b.z.arrival)
+    .slice(0, 200);
+
+  return el(
+    "div",
+    {},
+    el(
+      "div",
+      { class: "card" },
+      el("strong", {}, `${zonesLeft} of ${state.zones.length} hiding zones still possible`),
+      el("div", { class: "muted" }, `About ${state.grid.aliveAreaKm2().toFixed(1)} km² of ground left to search.`),
+    ),
+    el("h2", {}, "Add a question"),
+    questionForm(state, "ask", (q) => {
+      if (q) {
+        state.questions.push(q);
+        applyQuestions();
+        persist();
+      }
+      render();
+    }, helpers),
+    el(
+      "div",
+      { class: "muted" },
+      `Not modelled yet (ask them, but they won't shrink the map): ${RULESETS[state.settings.ruleset].notSupported.join(", ")}.`,
+    ),
+    state.settings.ruleset === "expert" && state.settings.size !== "large"
+      ? el(
+          "div",
+          { class: "muted" },
+          "Expert Mode thermometers are 25 and 50 mi, so in a city game they will rarely split anything.",
+        )
+      : null,
+    RULESETS[state.settings.ruleset].photos
+      ? el(
+          "details",
+          {},
+          el("summary", { class: "muted" }, "Known photo questions"),
+          el(
+            "ul",
+            { class: "legs" },
+            RULESETS[state.settings.ruleset].photos!.map((p) => el("li", {}, p)),
+          ),
+        )
+      : null,
+    el("h2", {}, `Questions asked (${state.questions.length})`),
+    state.questions.length
+      ? el(
+          "ul",
+          { class: "list qlog" },
+          state.questions.map((q, i) =>
+            el(
+              "li",
+              {},
+              el(
+                "span",
+                {},
+                `${i + 1}. ${describeQuestion(q, state.sets, formatDistance)}`,
+                state.questionErrors.has(i)
+                  ? el("div", { class: "status error" }, state.questionErrors.get(i)!)
+                  : null,
+              ),
+              el(
+                "button",
+                {
+                  class: "link",
+                  title: "Remove",
+                  onclick: () => {
+                    state.questions.splice(i, 1);
+                    applyQuestions();
+                    persist();
+                    render();
+                  },
+                },
+                "✕",
+              ),
+            ),
+          ),
+        )
+      : el("div", { class: "muted" }, "None yet."),
+    state.questions.length
+      ? el(
+          "button",
+          {
+            style: "margin-top:6px",
+            onclick: () => {
+              state.questions = [];
+              applyQuestions();
+              persist();
+              render();
+            },
+          },
+          "Clear all questions",
+        )
+      : null,
+    el("h2", {}, "Zones still possible"),
+    el(
+      "ul",
+      { class: "list" },
+      remaining.map(({ z, i, f }) =>
+        el(
+          "li",
+          { class: state.selected === i ? "selected" : "", onclick: () => selectZone(i) },
+          el("div", {}, z.name),
+          el("div", { class: "meta" }, `${Math.round(f * 100)}% of zone left · hider could arrive ${formatTime(z.arrival)}`),
+        ),
+      ),
+    ),
+  );
+}
+
+function render() {
+  const scroll = panel.scrollTop;
+  panel.replaceChildren(
+    el("h1", {}, "Hide + Seek transit helper"),
+    el(
+      "div",
+      { class: "tabs" },
+      (["hider", "seeker"] as const).map((t) =>
+        el(
+          "button",
+          {
+            class: state.tab === t ? "active" : "",
+            onclick: () => {
+              state.tab = t;
+              persist();
+              render();
+            },
+          },
+          t === "hider" ? "I'm hiding" : "I'm seeking",
+        ),
+      ),
+    ),
+    el("div", { id: "status", class: state.error ? "status error" : "status" }, state.status),
+    el("details", { open: !state.result }, el("summary", {}, "Game setup"), setupSection()),
+    el("h2", {}, state.tab === "hider" ? "Where can I hide?" : "Where could they be?"),
+    state.tab === "hider" ? hiderSection() : seekerSection(),
+  );
+  panel.scrollTop = scroll;
+  drawMap();
+}
+
+render();
+
+// Reload the last timetable so a page refresh mid-game keeps working.
+loadFile("gtfs").then(async (f) => {
+  if (!f?.files?.length) return;
+  await loadFeeds(f.files, false);
+  if (state.settings.origin) await calculate();
+});
