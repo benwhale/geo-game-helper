@@ -67,8 +67,11 @@ export interface PhotoAnswer {
   /** Image as a data: URL or a web URL. */
   image?: string;
   note?: string;
-  /** Where the image came from, when it isn't the hider's own. */
-  credit?: { title: string; url: string };
+  /**
+   * Where the image came from, when it isn't the hider's own. The title
+   * and link can name the place, so seekers only see them after the round.
+   */
+  credit?: { title: string; url: string; author?: string; license?: string };
 }
 
 export type SimQuestionStatus = "travelling" | "pending" | "answered" | "vetoed" | "randomized";
@@ -192,7 +195,14 @@ export function sanitizePhoto(p: PhotoAnswer | undefined): PhotoAnswer | undefin
   return {
     image: safeUrl(p.image, true),
     note: typeof p.note === "string" ? p.note.slice(0, 500) : undefined,
-    credit: url ? { title: String(p.credit?.title ?? "").slice(0, 200), url } : undefined,
+    credit: url
+      ? {
+          title: String(p.credit?.title ?? "").slice(0, 200),
+          url,
+          author: p.credit?.author === undefined ? undefined : String(p.credit.author).slice(0, 120),
+          license: p.credit?.license === undefined ? undefined : String(p.credit.license).slice(0, 40),
+        }
+      : undefined,
   };
 }
 

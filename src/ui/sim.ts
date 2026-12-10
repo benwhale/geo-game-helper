@@ -36,7 +36,7 @@ import {
 } from "../core/sim/game";
 import { CATEGORY_LABEL, questionMenu, randomReplacement, type MenuItem } from "../core/sim/menu";
 import { decodeGame, encodeGame, isSavedGame, mergeActions, type SavedGame, type SyncMessage } from "../core/sim/share";
-import { nearbyPhoto } from "../core/sim/photos";
+import { imageAsDataUrl, nearbyPhoto } from "../core/sim/photos";
 import { describeTrip, planTrip, type Trip } from "../core/sim/travel";
 import type { CellLayer } from "./cellLayer";
 import { el, field, filePicker, options } from "./dom";
@@ -370,12 +370,18 @@ export function createSim(host: SimHost) {
     const pos = positionOf(s, "hider", now()).pos;
     let photo: PhotoAnswer;
     try {
-      const p = await nearbyPhoto(pos, game.config.zoneRadiusM);
+      // Names of places around the hider: photos titled with them are passed over.
+      const feed = app().feed;
+      const avoid = feed ? feed.stations.filter((st) => haversine(st, pos) <= 3000).map((st) => st.name) : [];
+      if (s.hider.zone) avoid.push(s.hider.zone.name);
+      const p = await nearbyPhoto(pos, game.config.zoneRadiusM, fetch, avoid);
+      // Embed the image itself so its address (which holds the file name) isn't shown.
+      const image = p ? ((await imageAsDataUrl(p.image)) ?? p.image) : undefined;
       photo = p
         ? {
-            image: p.image,
-            note: "The computer can't take photos: this is the nearest geotagged photo on Wikimedia Commons to where it's hiding.",
-            credit: { title: p.title, url: p.page },
+            image,
+            note: "The computer can't take photos: this is a geotagged photo from Wikimedia Commons near where it's hiding.",
+            credit: { title: p.title, url: p.page, author: p.author, license: p.license },
           }
         : { note: "The computer can't take photos, and there are no geotagged photos near it on Wikimedia Commons." };
     } catch (e) {
@@ -636,10 +642,22 @@ export function createSim(host: SimHost) {
       { class: "photo" },
       safeUrl(pa.image, true) ? el("img", { src: safeUrl(pa.image, true), alt: "Hider's photo", referrerpolicy: "no-referrer" }) : null,
       pa.note ? el("div", { class: "muted" }, pa.note) : null,
-      pa.credit && safeUrl(pa.credit.url)
-        ? el("a", { class: "muted", href: safeUrl(pa.credit.url), target: "_blank", rel: "noopener noreferrer" }, `Photo: ${pa.credit.title} (Wikimedia Commons)`)
-        : null,
+      pa.credit ? photoCredit(pa.credit) : null,
     );
+  }
+
+  /**
+   * Attribution for a Commons photo. Its title and page usually name the
+   * place, so until the round is over only the author and licence show.
+   */
+  function photoCredit(c: NonNullable<PhotoAnswer["credit"]>): HTMLElement {
+    const neutral = `Photo: Wikimedia Commons${c.license ? `, ${c.license}` : ""}${c.author ? `, by ${c.author}` : ""}`;
+    if (s?.foundAt === undefined)
+      return el("div", { class: "muted" }, `${neutral}. The title and link appear when the round ends.`);
+    const url = safeUrl(c.url);
+    return url
+      ? el("a", { class: "muted", href: url, target: "_blank", rel: "noopener noreferrer" }, `${neutral}: ${c.title}`)
+      : el("div", { class: "muted" }, `${neutral}: ${c.title}`);
   }
 
   const streetViewLink = (p: LatLon & { heading?: number }) =>
