@@ -102,7 +102,11 @@ function questionPool(
 /**
  * Wrap feature sets so the nearest feature to each zone is looked up once.
  * The simulation asks about the same zone points thousands of times, and
- * on a city-sized feed this cuts scoring from about 19 s to 3 s.
+ * on a city-sized feed this cuts scoring from about 19 s to 2 s.
+ *
+ * The cache is keyed on the point object itself, so it only hits for the
+ * zone objects passed in; fresh points such as seeker centroids are looked
+ * up every time, which is correct but means callers must not copy zones.
  */
 function memoiseNearest(sets: Map<string, FeatureSet>): Map<string, FeatureSet> {
   const out = new Map<string, FeatureSet>();

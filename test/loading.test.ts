@@ -1,7 +1,7 @@
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { CsvStream } from "../src/core/csv";
-import { buildTimetable, loadGtfsZip, parseGtfs } from "../src/core/gtfs";
+import { buildTimetable, feedCoversDay, loadGtfsZip, parseGtfs } from "../src/core/gtfs";
 import { listZip, streamZipEntry } from "../src/core/zip";
 import { DATE, ORIGIN, toyFiles } from "./fixture";
 
@@ -66,6 +66,15 @@ describe("loading real-world feeds", () => {
     expect(all.trips.length).toBeGreaterThan(0);
     expect(saturday.trips.length).toBe(0);
     expect(saturday.loadedDates).toEqual(["20261212"]);
+  });
+
+  it("reloads when the game day's previous night was not loaded", () => {
+    const feed = { loadedDates: ["20261213", "20261214"] };
+    expect(feedCoversDay(feed, "20261214")).toBe(true);
+    // Moving the game back a day needs the 12th for trips past midnight.
+    expect(feedCoversDay(feed, "20261213")).toBe(false);
+    expect(feedCoversDay(feed, "20261215")).toBe(false);
+    expect(feedCoversDay({}, "20261215")).toBe(true);
   });
 
   it("moves a parent station that is far from its own platforms", () => {

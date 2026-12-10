@@ -10,6 +10,7 @@ import { bboxOf, MILE_M, type LatLon } from "../core/geo";
 import {
   addDays,
   buildTimetable,
+  feedCoversDay,
   formatDuration,
   formatTime,
   loadGtfsZip,
@@ -416,9 +417,9 @@ async function calculate() {
   const s = state.settings;
   if (!state.feed) return setStatus("Load a GTFS timetable first", true);
   if (!s.origin) return setStatus("Set the hider's start point on the map first", true);
-  if (state.feed.loadedDates && !state.feed.loadedDates.includes(serviceDate()) && state.feedFiles) {
+  if (!feedCoversDay(state.feed, serviceDate()) && state.feedFiles) {
     await loadFeeds(state.feedFiles, false);
-    if (!state.feed?.loadedDates?.includes(serviceDate())) return;
+    if (!state.feed || !feedCoversDay(state.feed, serviceDate())) return;
   }
   setStatus("Building the timetable for that day...");
   await nextFrame();

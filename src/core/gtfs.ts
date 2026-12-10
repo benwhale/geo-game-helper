@@ -517,6 +517,15 @@ export function addDays(date: string, n: number): string {
   return d.toISOString().slice(0, 10).replace(/-/g, "");
 }
 
+/**
+ * Whether a feed loaded with LoadOptions.dates can run a game on this day.
+ * The day before must be loaded too, for trips that run past midnight.
+ */
+export function feedCoversDay(feed: Pick<GtfsFeed, "loadedDates">, day: string): boolean {
+  const loaded = feed.loadedDates;
+  return !loaded || (loaded.includes(day) && loaded.includes(addDays(day, -1)));
+}
+
 export function activeServices(feed: Pick<GtfsFeed, "calendars" | "exceptions">, date: string): Set<string> {
   const active = new Set<string>();
   const wd = weekday(date);

@@ -37,12 +37,13 @@ export const POI_CATEGORIES: PoiCategory[] = [
 export const OVERPASS_URL = "https://overpass-api.de/api/interpreter";
 /**
  * Public Overpass servers, tried in order. The main one is often busy or
- * unreachable; a working mirror is remembered for the next category.
+ * unreachable; a working server is remembered for the next category. Each
+ * server that is asked sees the game area's bounding box.
  */
 export const OVERPASS_URLS = [
   OVERPASS_URL,
-  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
   "https://overpass.private.coffee/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
 ];
 
 export function overpassQuery(cats: PoiCategory[], bbox: BBox): string {
