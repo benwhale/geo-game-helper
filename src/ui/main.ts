@@ -31,6 +31,7 @@ import { el, field, options } from "./dom";
 import { questionForm } from "./questionForm";
 import { loadFile, loadJson, saveFile, saveJson } from "./store";
 import { createSim } from "./sim";
+import { categoryStyle, COLORS, difficultyColor, icon, ICONS, LOGO } from "./theme";
 
 // ---------------------------------------------------------------- state
 
@@ -135,32 +136,68 @@ const nextFrame = () => new Promise((r) => setTimeout(r, 20));
 
 // ---------------------------------------------------------------- map
 
-const map = L.map("map", { preferCanvas: true }).setView([48.5, 7], 5);
+/** Phone layout: the panel is a bottom sheet over a full-screen map. */
+const narrow = window.matchMedia("(max-width: 760px)");
+const map = L.map("map", { preferCanvas: true, attributionControl: false, zoomSnap: 0.5 }).setView([48.5, 7], 5);
+L.control.attribution({ position: narrow.matches ? "topright" : "bottomright" }).addTo(map);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19,
+  className: "basemap",
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
 }).addTo(map);
 const renderer = L.canvas({ padding: 0.3 });
 const zoneLayer = L.layerGroup().addTo(map);
-const cellLayer = new CellLayer("#0b6bcb").addTo(map);
+const cellLayer = new CellLayer(COLORS.possible).addTo(map);
 const questionLayer = L.layerGroup().addTo(map);
 const markerLayer = L.layerGroup().addTo(map);
 
+/** Keep fitted bounds clear of the bottom sheet on a phone. */
+function fitTo(b: L.LatLngBoundsExpression) {
+  const sheet = narrow.matches ? panel.getBoundingClientRect().height : 0;
+  map.fitBounds(b, { paddingTopLeft: [8, 8], paddingBottomRight: [8, 8 + sheet] });
+}
+
 let pickCallback: ((p: LatLon) => void) | null = null;
+
+/** Sheet height to go back to once a pick ends, if it was lowered for the pick. */
+let sheetBeforePick: (typeof SHEETS)[number] | null = null;
 
 function pickOnMap(prompt: string, cb: (p: LatLon) => void) {
   pickCallback = cb;
   document.body.classList.add("picking");
+  // On a phone, lower the sheet so there is map to tap.
+  if (narrow.matches && sheet !== "sheet-peek") {
+    sheetBeforePick ??= sheet;
+    setSheet("sheet-peek");
+  }
   setStatus(prompt);
 }
+
+/** Leave picking mode, raising the sheet back up if it was lowered. */
+function endPick() {
+  pickCallback = null;
+  document.body.classList.remove("picking");
+  if (sheetBeforePick) setSheet(sheetBeforePick);
+  sheetBeforePick = null;
+}
+
+function cancelPick() {
+  if (!pickCallback) return false;
+  endPick();
+  setStatus("Cancelled picking a spot.");
+  return true;
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") cancelPick();
+});
 
 map.on("click", (e: L.LeafletMouseEvent) => {
   const p = { lat: e.latlng.lat, lon: e.latlng.lng };
   state.lastPoint = p;
   if (pickCallback) {
     const cb = pickCallback;
-    pickCallback = null;
-    document.body.classList.remove("picking");
+    endPick();
     setStatus("");
     cb(p);
   }
@@ -181,20 +218,7 @@ function locate(cb: (p: LatLon) => void) {
 
 const helpers = { pick: pickOnMap, locate, stationSet: () => stationSetKey() };
 
-/** Colour from green (easy to find) to purple (hard). t in [0, 1]. */
-function ramp(t: number): string {
-  const stops = [
-    [26, 152, 80],
-    [254, 224, 139],
-    [244, 109, 67],
-    [118, 42, 131],
-  ];
-  const x = Math.max(0, Math.min(1, t)) * (stops.length - 1);
-  const i = Math.min(stops.length - 2, Math.floor(x));
-  const f = x - i;
-  const c = stops[i].map((v, k) => Math.round(v + (stops[i + 1][k] - v) * f));
-  return `rgb(${c[0]},${c[1]},${c[2]})`;
-}
+const ramp = difficultyColor;
 
 /** Hiding difficulty in [0, 1]: zones left to search dominate, questions break ties. */
 function difficultyValue(d: ZoneDifficulty, maxTied: number, maxQ: number): number {
@@ -215,6 +239,18 @@ function difficultyStats() {
   return { maxTied, maxQ };
 }
 
+/** A hiding zone's colour: by difficulty once scored, else by how late you arrive. */
+function zoneColor(
+  i: number,
+  stats = difficultyStats(),
+  start = state.result?.startTime ?? 0,
+  end = state.result?.endTime ?? 1,
+): string {
+  return state.difficulty && stats
+    ? ramp(difficultyValue(state.difficulty[i], stats.maxTied, stats.maxQ))
+    : ramp(1 - (state.zones[i].arrival - start) / Math.max(1, end - start));
+}
+
 function drawMap() {
   zoneLayer.clearLayers();
   questionLayer.clearLayers();
@@ -222,17 +258,16 @@ function drawMap() {
   const s = state.settings;
   if (s.origin) {
     L.circleMarker([s.origin.lat, s.origin.lon], {
-      radius: 7,
-      color: "#000",
-      weight: 2,
-      fillColor: "#ffd60a",
+      radius: 9,
+      color: "#fff",
+      weight: 3,
+      fillColor: COLORS.accent,
       fillOpacity: 1,
       renderer,
     })
       .bindTooltip("Hider start")
       .addTo(markerLayer);
   }
-  const stats = difficultyStats();
   if (state.tab === "play") {
     sim.draw();
     return;
@@ -240,19 +275,17 @@ function drawMap() {
   sim.draw();
   if (state.tab === "hider") {
     cellLayer.setGrid(null);
+    const stats = difficultyStats();
     const start = state.result?.startTime ?? 0;
     const end = state.result?.endTime ?? 1;
     state.zones.forEach((z, i) => {
-      const color =
-        state.difficulty && stats
-          ? ramp(difficultyValue(state.difficulty[i], stats.maxTied, stats.maxQ))
-          : ramp(1 - (z.arrival - start) / Math.max(1, end - start));
+      const color = zoneColor(i, stats, start, end);
       const circle = L.circle([z.lat, z.lon], {
         radius: z.radiusM,
-        color,
-        weight: state.selected === i ? 3 : 1,
+        color: state.selected === i ? COLORS.ink : color,
+        weight: state.selected === i ? 3 : 1.5,
         fillColor: color,
-        fillOpacity: state.selected === i ? 0.5 : 0.25,
+        fillOpacity: state.selected === i ? 0.55 : 0.3,
         renderer,
       });
       circle.bindTooltip(z.name);
@@ -271,16 +304,16 @@ function drawMap() {
           [z.lat, z.lon],
           [stand.lat, stand.lon],
         ],
-        { color: "#555", weight: 1.5, dashArray: "4 4", renderer },
+        { color: COLORS.ink, weight: 1.5, dashArray: "4 4", renderer },
       ).addTo(markerLayer);
       L.polyline(
         [
           [stand.lat, stand.lon],
           [ahead.lat, ahead.lon],
         ],
-        { color: "#c0262d", weight: 3, renderer },
+        { color: categoryStyle("photo").color, weight: 4, renderer },
       ).addTo(markerLayer);
-      L.circleMarker([stand.lat, stand.lon], { radius: 6, color: "#c0262d", fillColor: "#fff", fillOpacity: 1, renderer })
+      L.circleMarker([stand.lat, stand.lon], { radius: 7, color: categoryStyle("photo").color, weight: 3, fillColor: "#fff", fillOpacity: 1, renderer })
         .bindTooltip(`Photo spot, facing ${state.photoRoll.facing}`)
         .addTo(markerLayer);
     }
@@ -291,8 +324,9 @@ function drawMap() {
       if (frac && frac[i] === 0) return;
       const circle = L.circle([z.lat, z.lon], {
         radius: z.radiusM,
-        color: state.selected === i ? "#c0262d" : "#0b6bcb",
-        weight: state.selected === i ? 3 : 0.7,
+        color: state.selected === i ? COLORS.ink : COLORS.possible,
+        weight: state.selected === i ? 3 : 1,
+        opacity: state.selected === i ? 1 : 0.7,
         fill: false,
         renderer,
       });
@@ -311,8 +345,16 @@ function drawMap() {
 function drawQuestions() {
   state.questions.forEach((q, i) => {
     const tip = `${i + 1}. ${describeQuestion(q, state.sets, formatDistance)}`;
-    const dot = (p: LatLon, color = "#c0262d") =>
-      L.circleMarker([p.lat, p.lon], { radius: 5, color, fillColor: color, fillOpacity: 1, renderer })
+    const cat = categoryStyle(q.type).color;
+    const dot = (p: LatLon, hollow = false) =>
+      L.circleMarker([p.lat, p.lon], {
+        radius: 6,
+        color: hollow ? cat : "#fff",
+        weight: hollow ? 3 : 2,
+        fillColor: hollow ? "#fff" : cat,
+        fillOpacity: 1,
+        renderer,
+      })
         .bindTooltip(tip)
         .addTo(questionLayer);
     switch (q.type) {
@@ -321,9 +363,9 @@ function drawQuestions() {
         dot(q.seeker);
         L.circle([q.seeker.lat, q.seeker.lon], {
           radius: q.radiusM,
-          color: "#c0262d",
-          weight: 1.5,
-          dashArray: "6 4",
+          color: cat,
+          weight: 2.5,
+          dashArray: "8 6",
           fill: false,
           renderer,
         })
@@ -331,14 +373,14 @@ function drawQuestions() {
           .addTo(questionLayer);
         break;
       case "thermometer":
-        dot(q.from, "#2f6fdb");
-        dot(q.to, "#c0262d");
+        dot(q.from, true);
+        dot(q.to);
         L.polyline(
           [
             [q.from.lat, q.from.lon],
             [q.to.lat, q.to.lon],
           ],
-          { color: "#c0262d", weight: 2, renderer },
+          { color: cat, weight: 3, renderer },
         ).addTo(questionLayer);
         break;
       case "measuring":
@@ -406,7 +448,7 @@ async function loadFeeds(files: { name: string; data: Uint8Array }[], store: boo
     setStatus(`Loaded ${names}: ${feed.stations.length} stations, ${feed.routes.length} routes.${range}`);
     const bb = bboxOf(feed.stations);
     if (Number.isFinite(bb.minLat) && !state.settings.origin) {
-      map.fitBounds([
+      fitTo([
         [bb.minLat, bb.minLon],
         [bb.maxLat, bb.maxLon],
       ]);
@@ -454,7 +496,7 @@ async function calculate() {
   state.grid = new CandidateGrid(state.zones);
   sim.zonesChanged();
   const bb = bboxOf([s.origin, ...state.zones], s.zoneRadiusM);
-  map.fitBounds([
+  fitTo([
     [bb.minLat, bb.minLon],
     [bb.maxLat, bb.maxLon],
   ]);
@@ -568,6 +610,19 @@ function selectZone(i: number | null) {
 // ---------------------------------------------------------------- panel
 
 const panel = document.getElementById("panel")!;
+const app = document.getElementById("app")!;
+
+const step = (n: number, title: string) => el("h2", { class: "step" }, el("b", {}, n), title);
+
+/** Bottom sheet height on a phone: peek, half or full. */
+const SHEETS = ["sheet-peek", "sheet-half", "sheet-full"] as const;
+let sheet: (typeof SHEETS)[number] = "sheet-half";
+function setSheet(next: (typeof SHEETS)[number]) {
+  app.classList.remove(sheet);
+  sheet = next;
+  app.classList.add(sheet);
+}
+setSheet(sheet);
 
 function setupSection(): HTMLElement {
   const s = state.settings;
@@ -586,7 +641,7 @@ function setupSection(): HTMLElement {
   return el(
     "div",
     {},
-    el("h2", {}, "1. Timetable"),
+    step(1, "Timetable"),
     el(
       "div",
       { class: "muted" },
@@ -610,7 +665,7 @@ function setupSection(): HTMLElement {
     el("div", { class: "muted" }, "You can pick several zips, such as a bus feed and a rail feed. Big national feeds: trim them first (see the README)."),
     state.feed ? el("div", { class: "muted" }, `Using ${state.feedName}`) : null,
 
-    el("h2", {}, "2. Game"),
+    step(2, "Game"),
     field(
       "Game size",
       el(
@@ -692,6 +747,7 @@ function setupSection(): HTMLElement {
     el(
       "div",
       { class: "pick" },
+      icon(ICONS.pin),
       el("code", {}, s.origin ? `Start ${s.origin.lat.toFixed(5)}, ${s.origin.lon.toFixed(5)}` : "Start not set"),
       el(
         "button",
@@ -734,9 +790,9 @@ function setupSection(): HTMLElement {
         field("Seeker travel horizon (min)", num(s.seekerHorizonMin, (v) => update({ seekerHorizonMin: v }))),
       ),
     ),
-    el("div", { style: "margin-top:8px" }, el("button", { class: "primary", onclick: calculate }, "Calculate reachable zones")),
+    el("div", { style: "margin-top:12px" }, el("button", { class: "primary wide", onclick: calculate }, "Calculate reachable zones")),
 
-    el("h2", {}, "3. Places (optional)"),
+    step(3, "Places (optional)"),
     el(
       "div",
       { class: "muted" },
@@ -934,15 +990,20 @@ function hiderSection(): HTMLElement {
         const eta = state.seekerEta?.[i];
         return el(
           "li",
-          { class: state.selected === i ? "selected" : "", onclick: () => selectZone(i) },
-          el("div", {}, z.name),
+          { class: `zone-row${state.selected === i ? " selected" : ""}`, onclick: () => selectZone(i) },
+          el("span", { class: "dot", style: `background:${zoneColor(i)}` }),
           el(
             "div",
-            { class: "meta" },
-            `Arrive ${formatTime(z.arrival)}`,
-            eta !== undefined && Number.isFinite(eta) ? ` · seekers ${formatTime(eta)}` : " · seekers can't reach",
-            d ? ` · ${d.tiedWith > 1 ? `${d.tiedWith} zones left` : "isolated"} after ${d.questions} Qs` : "",
+            {},
+            el("div", { class: "name" }, z.name),
+            el(
+              "div",
+              { class: "meta" },
+              `Arrive ${formatTime(z.arrival)}`,
+              eta !== undefined && Number.isFinite(eta) ? ` · seekers ${formatTime(eta)}` : " · seekers can't reach",
+            ),
           ),
+          d ? el("span", { class: "chip", title: `After ${d.questions} questions` }, d.tiedWith > 1 ? `${d.tiedWith} left` : "isolated") : null,
         );
       }),
     ),
@@ -971,8 +1032,18 @@ function seekerSection(): HTMLElement {
     el(
       "div",
       { class: "card" },
-      el("strong", {}, `${zonesLeft} of ${state.zones.length} hiding zones still possible`),
-      el("div", { class: "muted" }, `About ${state.grid.aliveAreaKm2().toFixed(1)} km² of ground left to search.`),
+      el(
+        "div",
+        { class: "stat" },
+        el("div", { class: "big" }, zonesLeft, el("small", {}, ` / ${state.zones.length}`)),
+        el(
+          "div",
+          {},
+          el("strong", {}, "hiding zones still possible"),
+          el("div", { class: "muted" }, `About ${state.grid.aliveAreaKm2().toFixed(1)} km² of ground left to search.`),
+        ),
+      ),
+      el("div", { class: "meter" }, el("i", { style: `width:${(100 * zonesLeft) / Math.max(1, state.zones.length)}%` })),
     ),
     el("h2", {}, "Add a question"),
     questionForm(state, "ask", (q) => {
@@ -1016,10 +1087,11 @@ function seekerSection(): HTMLElement {
             el(
               "li",
               {},
+              el("span", { class: "qicon", style: `--cat:${categoryStyle(q.type).color}`, title: categoryStyle(q.type).label }, icon(categoryStyle(q.type).icon, "")),
               el(
                 "span",
                 {},
-                `${i + 1}. ${describeQuestion(q, state.sets, formatDistance)}`,
+                el("div", { class: "qtitle" }, `${i + 1}. ${describeQuestion(q, state.sets, formatDistance)}`),
                 state.questionErrors.has(i)
                   ? el("div", { class: "status error" }, state.questionErrors.get(i)!)
                   : null,
@@ -1029,6 +1101,7 @@ function seekerSection(): HTMLElement {
                 {
                   class: "link",
                   title: "Remove",
+                  "aria-label": "Remove question",
                   onclick: () => {
                     state.questions.splice(i, 1);
                     applyQuestions();
@@ -1036,7 +1109,7 @@ function seekerSection(): HTMLElement {
                     render();
                   },
                 },
-                "✕",
+                icon(ICONS.close),
               ),
             ),
           ),
@@ -1064,9 +1137,15 @@ function seekerSection(): HTMLElement {
       remaining.map(({ z, i, f }) =>
         el(
           "li",
-          { class: state.selected === i ? "selected" : "", onclick: () => selectZone(i) },
-          el("div", {}, z.name),
-          el("div", { class: "meta" }, `${Math.round(f * 100)}% of zone left · hider could arrive ${formatTime(z.arrival)}`),
+          { class: `zone-row${state.selected === i ? " selected" : ""}`, onclick: () => selectZone(i) },
+          el("span", { class: "dot", style: `background:${COLORS.possible};opacity:${0.35 + 0.65 * f}` }),
+          el(
+            "div",
+            {},
+            el("div", { class: "name" }, z.name),
+            el("div", { class: "meta" }, `Hider could arrive ${formatTime(z.arrival)}`),
+          ),
+          el("span", { class: "chip" }, `${Math.round(f * 100)}%`),
         ),
       ),
     ),
@@ -1075,29 +1154,57 @@ function seekerSection(): HTMLElement {
 
 function render() {
   const scroll = panel.scrollTop;
+  const logo = el("span");
+  logo.innerHTML = LOGO;
+  const tabs = { hider: ["Hide", ICONS.hide], seeker: ["Seek", ICONS.seek], play: ["Play", ICONS.play] } as const;
   panel.replaceChildren(
-    el("h1", {}, "Hide + Seek transit helper"),
     el(
-      "div",
-      { class: "tabs" },
-      (["hider", "seeker", "play"] as const).map((t) =>
+      "header",
+      { class: "topbar" },
+      el("button", {
+        class: "handle",
+        "aria-label": "Resize panel",
+        onclick: () => {
+          // While picking, the handle cancels the pick and restores the sheet.
+          if (cancelPick()) return;
+          setSheet(SHEETS[(SHEETS.indexOf(sheet) + 1) % SHEETS.length]);
+        },
+      }),
+      el(
+        "div",
+        { class: "topbar-main" },
+        el("div", { class: "brand" }, logo, el("h1", {}, "Hide + Seek", el("small", {}, "Transit helper"))),
         el(
-          "button",
-          {
-            class: state.tab === t ? "active" : "",
-            onclick: () => {
-              state.tab = t;
-              persist();
-              render();
+        "nav",
+        { class: "tabs", role: "tablist" },
+        (["hider", "seeker", "play"] as const).map((t) =>
+          el(
+            "button",
+            {
+              class: state.tab === t ? "active" : "",
+              role: "tab",
+              "aria-selected": String(state.tab === t),
+              onclick: () => {
+                state.tab = t;
+                persist();
+                render();
+              },
             },
-          },
-          t === "hider" ? "I'm hiding" : t === "seeker" ? "I'm seeking" : "Play a game",
+            icon(tabs[t][1]),
+            tabs[t][0],
+          ),
+        ),
         ),
       ),
+      el("div", { id: "status", class: state.error ? "status error" : "status" }, state.status),
     ),
-    el("div", { id: "status", class: state.error ? "status error" : "status" }, state.status),
-    el("details", { open: !state.result }, el("summary", {}, "Game setup"), setupSection()),
-    el("h2", {}, { hider: "Where can I hide?", seeker: "Where could they be?", play: "Simulated game" }[state.tab]),
+    el(
+      "details",
+      { class: "setup", open: !state.result },
+      el("summary", {}, "Game setup", icon(ICONS.gear)),
+      setupSection(),
+    ),
+    el("h2", { class: "title" }, { hider: "Where can I hide?", seeker: "Where could they be?", play: "Simulated game" }[state.tab]),
     state.tab === "hider" ? hiderSection() : state.tab === "seeker" ? seekerSection() : sim.section(),
   );
   panel.scrollTop = scroll;
