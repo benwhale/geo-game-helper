@@ -104,6 +104,11 @@ does not clash with other apps you serve. Change `BRANCH` or
 `UPDATE_INTERVAL` in `deploy/docker-compose.yml` to follow another branch
 or check more or less often. `docker logs geo-game-helper-web-1` shows the
 builds. Stop it with `docker compose -f deploy/docker-compose.yml down`.
+The container runs as an unprivileged user and installs dependencies with
+`--ignore-scripts`, since it builds whatever lands on `main` without a
+human step. If you started an earlier version that ran as root, recreate
+its volume once with `docker compose -f deploy/docker-compose.yml down -v`
+before `up -d --build`.
 While it runs, `npm run phone` cannot use port 4173.
 
 ## UK timetables
