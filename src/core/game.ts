@@ -69,7 +69,14 @@ export function formatDistance(m: number): string {
 
 export type Ruleset = "standard" | "expert";
 
-export type QuestionType = "radar" | "thermometer" | "measuring" | "matching" | "tentacles" | "transit-line";
+export type QuestionType =
+  | "radar"
+  | "thermometer"
+  | "measuring"
+  | "matching"
+  | "tentacles"
+  | "transit-line"
+  | "weather";
 
 export interface RulesetInfo {
   key: Ruleset;
@@ -78,14 +85,19 @@ export interface RulesetInfo {
   types: QuestionType[];
   radarMi?: number[];
   thermometerMi?: number[];
+  /** Place categories allowed as matching subjects (all when absent). */
+  matchingSubjects?: string[];
   /** Categories on the ruleset's card that the tool cannot compute yet. */
   notSupported: string[];
+  /** Photo questions known for the ruleset (shown for reference only). */
+  photos?: string[];
 }
 
 /**
  * Expert Mode, from the question menu shown in Hide + Seek: Italy (season
  * 20). Measuring and tentacles are gone, radar and thermometer lose their
- * short and medium options, and weather questions are added. Matching
+ * short and medium options, and weather questions are added ("is your
+ * wind speed / humidity / ... higher than mine?"). Matching
  * draws 2 keep 1 on a yes and 4 keep 2 on a no.
  */
 export const RULESETS: Record<Ruleset, RulesetInfo> = {
@@ -98,15 +110,29 @@ export const RULESETS: Record<Ruleset, RulesetInfo> = {
   expert: {
     key: "expert",
     label: "Expert Mode (season 20)",
-    types: ["radar", "thermometer", "matching", "transit-line"],
+    types: ["radar", "thermometer", "matching", "transit-line", "weather"],
     radarMi: [0.25, 5, 10, 25, 50],
     thermometerMi: [25, 50],
-    notSupported: ["weather", "photo", "admin divisions 1 to 4", "coast or beach", "body of water"],
+    // From the season 20 menu icons: no consulate, mountain, aquarium or theme park.
+    matchingSubjects: ["airport", "museum", "cinema", "zoo", "library", "park", "golf", "hospital"],
+    notSupported: ["photo", "admin divisions 1 to 4", "coast or beach", "body of water"],
+    // Known so far (from Ben, from the episodes); the menu shows 21 photo icons.
+    photos: [
+      "Tallest mountain visible from the train station",
+      "The train station building",
+      "Tallest building over 4 storeys (or none)",
+      "Largest inland body of water",
+      "Largest coastal body of water",
+      "Widest street in the zone",
+    ],
   },
 };
 
 /** The preset for a size with a ruleset's question menu applied. */
-export function effectivePreset(size: GameSize, ruleset: Ruleset = "standard"): GamePreset & { types: QuestionType[] } {
+export function effectivePreset(
+  size: GameSize,
+  ruleset: Ruleset = "standard",
+): GamePreset & { types: QuestionType[]; matchingSubjects?: string[]; stationSet?: string } {
   const base = PRESETS[size];
   const r = RULESETS[ruleset];
   return {
@@ -115,5 +141,6 @@ export function effectivePreset(size: GameSize, ruleset: Ruleset = "standard"): 
     thermometerM: r.thermometerMi ? r.thermometerMi.map((m) => m * MILE_M) : base.thermometerM,
     tentacles: r.types.includes("tentacles") ? base.tentacles : [],
     types: r.types,
+    matchingSubjects: r.matchingSubjects,
   };
 }

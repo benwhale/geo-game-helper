@@ -33,7 +33,7 @@ function binary(q: Question, sets: Map<string, FeatureSet>): Classifier {
 /** All questions the simulated seeker could ask from a position. */
 function questionPool(
   pos: LatLon,
-  preset: GamePreset & { types?: string[] },
+  preset: GamePreset & { types?: string[]; matchingSubjects?: string[]; stationSet?: string },
   sets: Map<string, FeatureSet>,
   used: Set<string>,
 ): Candidate[] {
@@ -65,7 +65,7 @@ function questionPool(
       add(`measuring:${key}`, `Measuring: ${set.label}`, () =>
       binary({ type: "measuring", seeker: pos, subject: key, answer: "closer" }, sets),
     );
-    if (set.matching && allows("matching"))
+    if (set.matching && allows("matching") && (!preset.matchingSubjects || preset.matchingSubjects.includes(key)))
       add(`matching:${key}`, `Matching: ${set.label}`, () =>
       binary({ type: "matching", seeker: pos, subject: key, answer: "yes" }, sets),
     );
@@ -73,7 +73,14 @@ function questionPool(
   if (sets.get("station")?.features.length && allows("matching")) {
     add("matching:name-length", "Matching station name length", () =>
       binary(
-        { type: "matching", seeker: pos, subject: "station", compare: "name-length", answer: "yes" },
+        {
+          type: "matching",
+          seeker: pos,
+          subject: "station",
+          compare: "name-length",
+          stationSet: preset.stationSet,
+          answer: "yes",
+        },
         sets,
       ),
     );
@@ -121,7 +128,7 @@ function entropy(groups: Map<string, number[]>, n: number): number {
 export function scoreZones(
   zones: Zone[],
   seekerStart: LatLon,
-  preset: GamePreset & { types?: string[] },
+  preset: GamePreset & { types?: string[]; matchingSubjects?: string[]; stationSet?: string },
   sets: Map<string, FeatureSet>,
   opts: { maxDepth?: number } = {},
 ): ZoneDifficulty[] {

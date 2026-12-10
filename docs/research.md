@@ -82,8 +82,27 @@ not confirmed rules.
 The tool's **Expert Mode** ruleset uses the radar and thermometer options
 above, offers only matching, radar, thermometer and transit line questions,
 and leaves measuring and tentacles out of the difficulty simulation.
-Weather, photo, admin division, coast and water questions are listed as
-not modelled yet.
+Admin division, coast and water questions are listed as not modelled yet.
+
+**Weather** (from Ben): each weather question asks whether the hider's
+reading is higher than the seekers', for example "is your wind speed higher
+than mine?", and the same for humidity. Temperature and rain presumably
+work the same way. The tool applies these with live current conditions
+from Open-Meteo, sampled at the seekers' spot and across every zone still
+possible (about one sample per 2 km, as weather models are coarser than
+that). The fan icon's meaning is unconfirmed, so wind gusts is offered as
+a guess.
+
+**Photo** questions known so far (from Ben):
+
+* Tallest mountain visible from the train station
+* The train station building
+* Tallest building, now "over 4 storeys" (or none)
+* Largest body of water, split into inland and coastal versions
+* Widest street in the zone
+
+The menu shows 21 photo icons, so this list is incomplete. Photos can't
+narrow the map, so they are listed for reference only.
 
 ### Existing community tools
 

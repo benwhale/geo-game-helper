@@ -1,5 +1,7 @@
 import type { FeatureSet } from "./features";
 import { haversine, type LatLon } from "./geo";
+import { PointIndex } from "./spatialIndex";
+import { WEATHER_METRICS, type WeatherSample } from "./weather";
 
 /**
  * A question as asked by the seekers, together with the hider's answer.
@@ -15,6 +17,11 @@ export type Question =
       subject: string;
       /** "same" compares the nearest feature itself, "name-length" its name length. */
       compare?: "same" | "name-length";
+      /**
+       * For name length: which stations the seekers' own station is taken
+       * from ("station" or "nonbus-station" when zones exclude bus stops).
+       */
+      stationSet?: string;
       answer: "yes" | "no";
     }
   | {
@@ -24,6 +31,18 @@ export type Question =
       radiusM: number;
       /** Feature id named by the hider, or null for "not within reach". */
       answer: string | null;
+    }
+  | {
+      type: "weather";
+      seeker: LatLon;
+      /** WEATHER_METRICS key. */
+      metric: string;
+      /** The seekers' own reading when asked. */
+      seekerValue: number;
+      /** Readings across the candidate area at the same time. */
+      samples: WeatherSample[];
+      /** Whether the hider's reading is higher than the seekers'. */
+      answer: "higher" | "lower";
     }
   | {
       type: "transit-line";
@@ -71,7 +90,8 @@ export function compileZoneQuestion(q: Question, sets: Map<string, FeatureSet>):
     return (st) => (set.features[st]?.routes ?? []).includes(q.route) === yes;
   }
   if (q.type === "matching" && q.compare === "name-length") {
-    const seekerKey = nearestKey(set, q.seeker, "name-length");
+    const seekerSet = sets.get(q.stationSet ?? "station") ?? set;
+    const seekerKey = nearestKey(seekerSet, q.seeker, "name-length");
     const same = q.answer === "yes";
     return (st) => (stationNameLength(set.features[st]?.name ?? "") === seekerKey) === same;
   }
@@ -119,6 +139,18 @@ export function compileQuestion(q: Question, sets: Map<string, FeatureSet>): Pre
         return set.index.nearestAmong(p, inReach).index === named;
       };
     }
+    case "weather": {
+      // Each point takes the reading of the nearest sample. "Lower" also
+      // covers equal readings, as the hider can only say higher or not.
+      const samples = q.samples.filter((x) => Number.isFinite(x.v));
+      const idx = new PointIndex(samples, 5000);
+      const higher = q.answer === "higher";
+      return (p) => {
+        const n = idx.nearest(p);
+        if (n.index < 0) return true;
+        return samples[n.index].v > q.seekerValue === higher;
+      };
+    }
     case "transit-line": {
       const set = need("station");
       const yes = q.answer === "yes";
@@ -149,11 +181,16 @@ export function describeQuestion(q: Question, sets: Map<string, FeatureSet>, fmt
     }
     case "transit-line":
       return `Transit line ${q.routeName}: ${q.answer}`;
+    case "weather": {
+      const m = WEATHER_METRICS.find((x) => x.key === q.metric);
+      return `Weather, ${m?.label ?? q.metric} vs ${q.seekerValue}${m?.unit ?? ""}: ${q.answer}`;
+    }
   }
 }
 
 /** The positive answer for each binary question type. */
 const POSITIVE: Record<Exclude<Question["type"], "tentacles">, string> = {
+  weather: "higher",
   radar: "yes",
   thermometer: "hotter",
   measuring: "closer",
@@ -161,6 +198,7 @@ const POSITIVE: Record<Exclude<Question["type"], "tentacles">, string> = {
   "transit-line": "yes",
 };
 const NEGATIVE: Record<Exclude<Question["type"], "tentacles">, string> = {
+  weather: "lower",
   radar: "no",
   thermometer: "colder",
   measuring: "further",

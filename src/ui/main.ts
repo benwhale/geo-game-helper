@@ -170,7 +170,7 @@ function locate(cb: (p: LatLon) => void) {
   );
 }
 
-const helpers = { pick: pickOnMap, locate };
+const helpers = { pick: pickOnMap, locate, stationSet: () => stationSetKey() };
 
 /** Colour from green (easy to find) to purple (hard). t in [0, 1]. */
 function ramp(t: number): string {
@@ -432,13 +432,21 @@ function scoreDifficulty() {
   state.difficulty = scoreZones(
     state.zones,
     state.settings.origin,
-    effectivePreset(state.settings.size, state.settings.ruleset),
+    {
+      ...effectivePreset(state.settings.size, state.settings.ruleset),
+      stationSet: stationSetKey(),
+    },
     state.sets,
   );
   setStatus(
     `${state.zones.length} hiding zones reachable. Difficulty scored in ${Math.round(performance.now() - t)} ms.`,
   );
   render();
+}
+
+/** Which stations the seekers' own station comes from for name length. */
+function stationSetKey(): string {
+  return state.settings.zoneStations === "non-bus" && state.sets.has("nonbus-station") ? "nonbus-station" : "station";
 }
 
 function applyQuestions() {
@@ -879,6 +887,25 @@ function seekerSection(): HTMLElement {
       { class: "muted" },
       `Not modelled yet (ask them, but they won't shrink the map): ${RULESETS[state.settings.ruleset].notSupported.join(", ")}.`,
     ),
+    state.settings.ruleset === "expert" && state.settings.size !== "large"
+      ? el(
+          "div",
+          { class: "muted" },
+          "Expert Mode thermometers are 25 and 50 mi, so in a city game they will rarely split anything.",
+        )
+      : null,
+    RULESETS[state.settings.ruleset].photos
+      ? el(
+          "details",
+          {},
+          el("summary", { class: "muted" }, "Known photo questions"),
+          el(
+            "ul",
+            { class: "legs" },
+            RULESETS[state.settings.ruleset].photos!.map((p) => el("li", {}, p)),
+          ),
+        )
+      : null,
     el("h2", {}, `Questions asked (${state.questions.length})`),
     state.questions.length
       ? el(

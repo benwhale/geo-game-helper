@@ -60,7 +60,7 @@ describe("mergeFeeds", () => {
     const p2 = offset(d, 3000, 0);
     const bus = parseGtfs(
       new Map([
-        ["stops.txt", `stop_id,stop_name,stop_lat,stop_lon\nX,Delta Road,${p1.lat},${p1.lon}\nY,Yankee,${p2.lat},${p2.lon}`],
+        ["stops.txt", `stop_id,stop_name,stop_lat,stop_lon\nX,Xray Lane,${p1.lat},${p1.lon}\nY,Yankee,${p2.lat},${p2.lon}`],
         ["routes.txt", "route_id,route_short_name,route_long_name,route_type\nS,S1,Shuttle,3"],
         ["trips.txt", "route_id,service_id,trip_id\nS,WK,s1"],
         ["stop_times.txt", "trip_id,arrival_time,departure_time,stop_id,stop_sequence\ns1,08:20:00,08:20:00,X,1\ns1,08:30:00,08:30:00,Y,2"],

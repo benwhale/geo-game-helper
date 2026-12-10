@@ -70,5 +70,15 @@ export function gtfsFeatureSets(feed: GtfsFeed): FeatureSet[] {
   ];
   if (rail.length)
     sets.push(makeFeatureSet("rail-station", "Rail station", rail, { matching: false }));
+  // Stations that can hold hiding zones in a "no bus stops" game. Used for the
+  // seekers' side of station name length in that mode.
+  const nonBus = stations.filter((_, i) => isNonBusStation(feed, i));
+  if (nonBus.length)
+    sets.push(
+      makeFeatureSet("nonbus-station", "Rail, metro, tram or ferry station", nonBus, {
+        measuring: false,
+        matching: false,
+      }),
+    );
   return sets;
 }

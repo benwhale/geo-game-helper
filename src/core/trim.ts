@@ -198,6 +198,14 @@ export async function trimGtfs(
   });
   put("frequencies.txt", freqHeader, freqRows);
 
+  // Interchange times (rail feeds converted from CIF rely on these).
+  const keptIds = new Set([...stopRows].filter(([id]) => usedStops.has(id) || parents.has(id)).map(([id]) => id));
+  const transferRows: string[] = [];
+  const transfersHeader = await readTable(src, "transfers.txt", (get, raw) => {
+    if (keptIds.has(get("from_stop_id")) && keptIds.has(get("to_stop_id"))) transferRows.push(raw);
+  });
+  put("transfers.txt", transfersHeader, transferRows);
+
   const agencyRows: string[] = [];
   put("agency.txt", await readTable(src, "agency.txt", (_g, raw) => agencyRows.push(raw)), agencyRows);
 

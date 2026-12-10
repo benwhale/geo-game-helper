@@ -8,7 +8,9 @@ export const STOP_CLUSTER_M = 150;
 /** Stop name without stop letters, bay numbers or bracketed indicators. */
 export function cleanStopName(name: string): string {
   return name
-    .replace(/\s*\((?:stop|stand|bay|platform|stance)?\s*[a-z0-9]{0,4}\)\s*$/i, "")
+    // "(Stop A)", "(Stand 3)", "(Bay 12)", or a bare one or two character
+    // indicator like "(A)" or "(N1)". Not "(DLR)" or "(St P)".
+    .replace(/\s*\((?:(?:stop|stand|bay|platform|stance)\s*[a-z0-9]{1,4}|[a-z0-9]{1,2})\)\s*$/i, "")
     .replace(/\s+(?:stop|stand|bay|stance)\s+[a-z0-9]{1,4}$/i, "")
     .trim();
 }
@@ -183,6 +185,12 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     stopIdx.set(r.stop_id, i);
     stops.push({ id: r.stop_id, name: r.stop_name, lat, lon, station: st });
     stations[st].stops.push(i);
+  }
+  // Grouped stops sit at the centre of their group.
+  for (const s of stations) {
+    if (!s.id.startsWith("stop:") || s.stops.length < 2) continue;
+    s.lat = s.stops.reduce((a, i) => a + stops[i].lat, 0) / s.stops.length;
+    s.lon = s.stops.reduce((a, i) => a + stops[i].lon, 0) / s.stops.length;
   }
   // Fix up stations whose parent had no usable coordinates.
   for (const s of stations) {
@@ -484,5 +492,80 @@ export function mergeFeeds(feeds: GtfsFeed[]): GtfsFeed {
         : [a, b];
     }
   });
-  return out;
+  return joinStationsAcrossFeeds(out);
+}
+
+/** Words that say what kind of stop it is rather than where it is. */
+const GENERIC = new Set(
+  "station stn rail railway train tram tramstop metro metrolink underground tube dlr overground bus stop stops interchange the and platform platforms".split(
+    " ",
+  ),
+);
+
+function placeWords(name: string): Set<string> {
+  return new Set(
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .split(" ")
+      .filter((w) => w && !GENERIC.has(w)),
+  );
+}
+
+/** Same place if one name's place words are all in the other's. */
+export function similarStationNames(a: string, b: string): boolean {
+  const wa = placeWords(a);
+  const wb = placeWords(b);
+  if (!wa.size || !wb.size) return false;
+  const [small, big] = wa.size <= wb.size ? [wa, wb] : [wb, wa];
+  for (const w of small) if (!big.has(w)) return false;
+  return true;
+}
+
+/** Stations in different feeds this close, with similar names, are one station. */
+export const CROSS_FEED_JOIN_M = 250;
+
+/**
+ * Join stations from different feeds that are the same interchange, such as
+ * Manchester Piccadilly in a rail feed and Piccadilly in a tram feed, so the
+ * zone has one station served by both sets of routes. The first feed's
+ * station keeps its name and position.
+ */
+export function joinStationsAcrossFeeds(feed: GtfsFeed): GtfsFeed {
+  const feedOf = (st: Station) => st.id.slice(0, st.id.indexOf(":"));
+  const keep: number[] = [];
+  const target = new Int32Array(feed.stations.length).fill(-1);
+  const idx = new Map<string, number[]>(); // coarse grid of kept stations
+  const cellKey = (p: LatLon, dx = 0, dy = 0) => `${Math.floor(p.lat / 0.005) + dy},${Math.floor(p.lon / 0.008) + dx}`;
+  feed.stations.forEach((st, i) => {
+    for (let dx = -1; dx <= 1 && target[i] < 0; dx++) {
+      for (let dy = -1; dy <= 1 && target[i] < 0; dy++) {
+        for (const k of idx.get(cellKey(st, dx, dy)) ?? []) {
+          const other = feed.stations[k];
+          if (feedOf(other) === feedOf(st)) continue;
+          if (haversine(other, st) > CROSS_FEED_JOIN_M) continue;
+          if (!similarStationNames(other.name, st.name)) continue;
+          target[i] = k;
+          break;
+        }
+      }
+    }
+    if (target[i] >= 0) return;
+    target[i] = i;
+    keep.push(i);
+    const key = cellKey(st);
+    let b = idx.get(key);
+    if (!b) idx.set(key, (b = []));
+    b.push(i);
+  });
+  if (keep.length === feed.stations.length) return feed;
+  const newIndex = new Map(keep.map((old, n) => [old, n]));
+  const stations: Station[] = keep.map((old) => ({ ...feed.stations[old], stops: [], routes: [] }));
+  feed.stations.forEach((st, i) => {
+    const dest = stations[newIndex.get(target[i])!];
+    dest.stops.push(...st.stops);
+    for (const r of st.routes) if (!dest.routes.includes(r)) dest.routes.push(r);
+  });
+  const stops = feed.stops.map((s) => ({ ...s, station: newIndex.get(target[s.station])! }));
+  return { ...feed, stops, stations };
 }

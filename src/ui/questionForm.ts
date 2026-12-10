@@ -2,11 +2,14 @@ import { effectivePreset, formatDistance } from "../core/game";
 import { haversine, MILE_M, type LatLon } from "../core/geo";
 import { answerFor, describeQuestion, MissingFeaturesError, tentacleOptions, type Question } from "../core/questions";
 import { el, field, options } from "./dom";
+import { fetchWeather, thinPoints, WEATHER_METRICS } from "../core/weather";
 import type { AppState } from "./main";
 
 export interface FormHelpers {
   pick: (prompt: string, cb: (p: LatLon) => void) => void;
   locate: (cb: (p: LatLon) => void) => void;
+  /** Feature set key for the seekers' station in name length questions. */
+  stationSet: () => string;
 }
 
 type QType = Question["type"];
@@ -19,13 +22,15 @@ interface Draft {
   radiusM: number;
   subject: string;
   route: number;
+  metric: string;
+  stationSet?: string;
   answer: string;
   result?: string;
 }
 
 const drafts: Record<"ask" | "answer", Draft> = {
-  ask: { type: "radar", radiusM: 0, subject: "", route: -1, answer: "yes" },
-  answer: { type: "radar", radiusM: 0, subject: "", route: -1, answer: "yes" },
+  ask: { type: "radar", radiusM: 0, subject: "", route: -1, metric: "wind", answer: "yes" },
+  answer: { type: "radar", radiusM: 0, subject: "", route: -1, metric: "wind", answer: "yes" },
 };
 
 const TYPES: { value: QType; label: string }[] = [
@@ -35,6 +40,7 @@ const TYPES: { value: QType; label: string }[] = [
   { value: "matching", label: "Matching (same nearest X?)" },
   { value: "tentacles", label: "Tentacles (which X are you nearest?)" },
   { value: "transit-line", label: "Transit line (does my train stop at your station?)" },
+  { value: "weather", label: "Weather (is yours higher than mine?)" },
 ];
 
 const ANSWERS: Record<Exclude<QType, "tentacles">, string[]> = {
@@ -43,6 +49,7 @@ const ANSWERS: Record<Exclude<QType, "tentacles">, string[]> = {
   measuring: ["closer", "further"],
   matching: ["yes", "no"],
   "transit-line": ["yes", "no"],
+  weather: ["higher", "lower"],
 };
 
 /** Build the Question described by a draft, or explain what is missing. */
@@ -63,7 +70,14 @@ function toQuestion(d: Draft): Question | string {
       if (!d.seeker) return "Set the seekers' location";
       if (!d.subject) return "Choose what to match";
       return d.subject === "name-length"
-        ? { type: "matching", seeker: d.seeker, subject: "station", compare: "name-length", answer: answer as "yes" | "no" }
+        ? {
+            type: "matching",
+            seeker: d.seeker,
+            subject: "station",
+            compare: "name-length",
+            stationSet: d.stationSet,
+            answer: answer as "yes" | "no",
+          }
         : { type: "matching", seeker: d.seeker, subject: d.subject, answer: answer as "yes" | "no" };
     case "tentacles":
       if (!d.seeker) return "Set the seekers' location";
@@ -74,6 +88,17 @@ function toQuestion(d: Draft): Question | string {
         subject: d.subject,
         radiusM: d.radiusM,
         answer: answer === "" ? null : answer,
+      };
+    case "weather":
+      if (!d.seeker) return "Set the seekers' location";
+      // Readings are filled in from live data when the question is applied.
+      return {
+        type: "weather",
+        seeker: d.seeker,
+        metric: d.metric,
+        seekerValue: NaN,
+        samples: [],
+        answer: answer as "higher" | "lower",
       };
     case "transit-line":
       if (d.route < 0) return "Choose the line you are on";
@@ -88,6 +113,7 @@ export function questionForm(
   helpers: FormHelpers,
 ): HTMLElement {
   const d = drafts[mode];
+  d.stationSet = helpers.stationSet();
   const preset = effectivePreset(state.settings.size, state.settings.ruleset);
   const types = TYPES.filter((t) => preset.types.includes(t.value));
   if (!preset.types.includes(d.type)) {
@@ -184,7 +210,9 @@ export function questionForm(
         [
           { value: "", label: "Choose..." },
           { value: "name-length", label: "Station name length" },
-          ...setLabels((k) => !!state.sets.get(k)?.matching),
+          ...setLabels(
+            (k) => !!state.sets.get(k)?.matching && (!preset.matchingSubjects || preset.matchingSubjects.includes(k)),
+          ),
         ],
         (v) => (d.subject = v),
       ),
@@ -209,6 +237,17 @@ export function questionForm(
           (v) => ((d.radiusM = Number(v)), (d.answer = "")),
         ),
       ),
+    );
+  }
+  if (d.type === "weather") {
+    parts.push(
+      select(
+        "Compare",
+        d.metric,
+        WEATHER_METRICS.map((m) => ({ value: m.key, label: m.label })),
+        (v) => (d.metric = v),
+      ),
+      el("div", { class: "muted" }, "Uses current conditions from Open-Meteo at your spot and across every zone still possible."),
     );
   }
   if (d.type === "transit-line") {
@@ -258,9 +297,25 @@ export function questionForm(
         "button",
         {
           class: "primary",
-          onclick: () => {
+          onclick: async () => {
             const q = toQuestion(d);
             if (typeof q === "string") return void (msg.textContent = q);
+            if (q.type === "weather") {
+              const metric = WEATHER_METRICS.find((m) => m.key === q.metric)!;
+              const alive = state.grid?.zoneAliveFraction();
+              const pts = thinPoints(state.zones.filter((_, i) => !alive || alive[i] > 0));
+              msg.className = "status";
+              msg.textContent = `Fetching ${metric.label.toLowerCase()} for ${pts.length + 1} places...`;
+              try {
+                const values = await fetchWeather([q.seeker, ...pts], metric);
+                if (!Number.isFinite(values[0])) throw new Error("No reading for your location");
+                q.seekerValue = values[0];
+                q.samples = pts.map((p, i) => ({ lat: p.lat, lon: p.lon, v: values[i + 1] }));
+              } catch (e) {
+                msg.className = "status error";
+                return void (msg.textContent = `Weather lookup failed: ${(e as Error).message}`);
+              }
+            }
             if (q.type === "transit-line") {
               const r = state.feed?.routes[q.route];
               q.routeName = r ? r.shortName || r.longName || r.id : String(q.route);
@@ -281,11 +336,19 @@ export function questionForm(
         "button",
         {
           class: "primary",
-          onclick: () => {
+          onclick: async () => {
             const q = toQuestion({ ...d, answer: d.type === "tentacles" ? "" : ANSWERS[d.type][0] });
             if (typeof q === "string") d.result = q;
             else if (!d.hider) d.result = "Set where you are hiding";
-            else {
+            else if (q.type === "weather") {
+              const metric = WEATHER_METRICS.find((m) => m.key === q.metric)!;
+              try {
+                const [mine, theirs] = await fetchWeather([d.hider, q.seeker], metric);
+                d.result = `Answer: ${mine > theirs ? "higher" : "lower"} (you ${mine}${metric.unit}, seekers ${theirs}${metric.unit})`;
+              } catch (e) {
+                d.result = `Weather lookup failed: ${(e as Error).message}`;
+              }
+            } else {
               try {
                 // Station questions are about the zone's own station when one is selected.
                 const z = state.selected !== null ? state.zones[state.selected] : undefined;
