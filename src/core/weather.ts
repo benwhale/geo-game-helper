@@ -12,16 +12,25 @@ export interface WeatherMetric {
   /** Open-Meteo "current" variable. */
   variable: string;
   unit: string;
+  /**
+   * Readings this close to the seekers' are never ruled out: the hider's
+   * weather app and the model used here won't agree exactly.
+   */
+  tolerance: number;
 }
 
 export const WEATHER_METRICS: WeatherMetric[] = [
-  { key: "temperature", label: "Temperature", variable: "temperature_2m", unit: "°C" },
-  { key: "rain", label: "Rain", variable: "precipitation", unit: "mm" },
-  { key: "humidity", label: "Humidity", variable: "relative_humidity_2m", unit: "%" },
-  { key: "wind", label: "Wind speed", variable: "wind_speed_10m", unit: "km/h" },
-  { key: "gusts", label: "Wind gusts", variable: "wind_gusts_10m", unit: "km/h" },
+  { key: "temperature", label: "Temperature", variable: "temperature_2m", unit: "°C", tolerance: 1 },
+  { key: "rain", label: "Rain", variable: "precipitation", unit: "mm", tolerance: 0.2 },
+  { key: "humidity", label: "Humidity", variable: "relative_humidity_2m", unit: "%", tolerance: 5 },
+  { key: "wind", label: "Wind speed", variable: "wind_speed_10m", unit: "km/h", tolerance: 5 },
+  { key: "gusts", label: "Wind gusts", variable: "wind_gusts_10m", unit: "km/h", tolerance: 5 },
 ];
 
+/**
+ * Open-Meteo's free API is for non-commercial use, and each location in a
+ * multi-location request counts towards its rate limits.
+ */
 export const OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast";
 /** Coordinates per request; Open-Meteo accepts lists of locations. */
 const BATCH = 100;

@@ -57,6 +57,17 @@ describe("joining stations across feeds", () => {
     expect(pred(1)).toBe(false);
   });
 
+  it("keeps the rail station whichever feed loads first", () => {
+    const bus = feed([["b1", "Piccadilly Station", 80, -40], ["b2", "Piccadilly Station", 150, 20]], ["86", 3]);
+    for (const order of [[rail, tram, bus], [bus, tram, rail], [tram, bus, rail]]) {
+      const m = mergeFeeds(order);
+      const pic = m.stations.find((s) => s.stops.length === 4)!;
+      expect(pic.name).toBe("Manchester Piccadilly");
+      expect(pic.lat).toBeCloseTo(at(0).lat, 6);
+      expect(pic.routes.map((r) => m.routes[r].shortName).sort()).toEqual(["86", "Metrolink", "Rail"]);
+    }
+  });
+
   it("compares names by place words", () => {
     expect(similarStationNames("Manchester Piccadilly", "Piccadilly (Manchester Metrolink)")).toBe(true);
     expect(similarStationNames("Piccadilly", "Piccadilly Gardens")).toBe(true);
@@ -169,6 +180,26 @@ describe("weather", () => {
     );
     expect(pred(at(1000))).toBe(false);
     expect(pred(at(19000))).toBe(true);
+  });
+
+  it("keeps readings within the tolerance on either answer", () => {
+    const q = {
+      type: "weather" as const,
+      seeker: ORIGIN,
+      metric: "temperature",
+      seekerValue: 8,
+      samples: [
+        { ...at(0), v: 7.9 },
+        { ...at(20000), v: 6 },
+        { ...at(40000), v: 10 },
+      ],
+    };
+    const higher = compileQuestion({ ...q, answer: "higher" }, new Map());
+    expect(higher(at(0))).toBe(true); // 7.9 vs 8.0: too close to call
+    expect(higher(at(20000))).toBe(false);
+    const lower = compileQuestion({ ...q, answer: "lower" }, new Map());
+    expect(lower(at(0))).toBe(true);
+    expect(lower(at(40000))).toBe(false);
   });
 
   it("thins points to about one per 2 km", () => {

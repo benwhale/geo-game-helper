@@ -140,15 +140,19 @@ export function compileQuestion(q: Question, sets: Map<string, FeatureSet>): Pre
       };
     }
     case "weather": {
-      // Each point takes the reading of the nearest sample. "Lower" also
-      // covers equal readings, as the hider can only say higher or not.
+      // Each point takes the reading of the nearest sample. Only places
+      // clearly on the wrong side are ruled out: readings within the
+      // metric's tolerance of the seekers' stay, as the hider's own app
+      // may disagree slightly with the model.
       const samples = q.samples.filter((x) => Number.isFinite(x.v));
       const idx = new PointIndex(samples, 5000);
+      const tol = WEATHER_METRICS.find((m) => m.key === q.metric)?.tolerance ?? 0;
       const higher = q.answer === "higher";
       return (p) => {
         const n = idx.nearest(p);
         if (n.index < 0) return true;
-        return samples[n.index].v > q.seekerValue === higher;
+        const v = samples[n.index].v;
+        return higher ? v > q.seekerValue - tol : v < q.seekerValue + tol;
       };
     }
     case "transit-line": {

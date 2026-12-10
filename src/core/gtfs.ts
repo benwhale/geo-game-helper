@@ -526,40 +526,72 @@ export function similarStationNames(a: string, b: string): boolean {
 export const CROSS_FEED_JOIN_M = 250;
 
 /**
+ * How much a station should anchor a join: rail beats metro and tram, which
+ * beat ferry, which beats bus. A real parent station beats a stop group.
+ */
+function stationStrength(feed: GtfsFeed, st: Station): number {
+  let best = 0;
+  for (const r of st.routes) {
+    const t = feed.routes[r].type;
+    const rank =
+      t === 2 || (t >= 100 && t < 200)
+        ? 4
+        : t === 0 || t === 1 || t === 5 || t === 7 || t === 12 || (t >= 400 && t < 500) || (t >= 900 && t < 1000)
+          ? 3
+          : t === 4 || (t >= 1000 && t < 1100)
+            ? 2
+            : 1;
+    best = Math.max(best, rank);
+  }
+  return best * 2 + (st.id.includes(":stop:") ? 0 : 1);
+}
+
+/**
  * Join stations from different feeds that are the same interchange, such as
  * Manchester Piccadilly in a rail feed and Piccadilly in a tram feed, so the
- * zone has one station served by both sets of routes. The first feed's
- * station keeps its name and position.
+ * zone has one station served by both sets of routes.
+ *
+ * The strongest station (see stationStrength) keeps its name and position
+ * whatever order the feeds were loaded in, and every matching station from
+ * other feeds joins it. Names match when one name's place words are all in
+ * the other's, so a one-word name like "Victoria" matches "Victoria Coach
+ * Station"; the distance limit is what keeps "Piccadilly Gardens" apart from
+ * "Piccadilly". For transit line answers that is acceptable: buses stopping
+ * right outside an interchange do serve it.
  */
 export function joinStationsAcrossFeeds(feed: GtfsFeed): GtfsFeed {
   const feedOf = (st: Station) => st.id.slice(0, st.id.indexOf(":"));
-  const keep: number[] = [];
-  const target = new Int32Array(feed.stations.length).fill(-1);
-  const idx = new Map<string, number[]>(); // coarse grid of kept stations
-  const cellKey = (p: LatLon, dx = 0, dy = 0) => `${Math.floor(p.lat / 0.005) + dy},${Math.floor(p.lon / 0.008) + dx}`;
-  feed.stations.forEach((st, i) => {
-    for (let dx = -1; dx <= 1 && target[i] < 0; dx++) {
-      for (let dy = -1; dy <= 1 && target[i] < 0; dy++) {
+  const n = feed.stations.length;
+  const strength = feed.stations.map((st) => stationStrength(feed, st));
+  const order = [...Array(n).keys()].sort((a, b) => strength[b] - strength[a] || a - b);
+  const target = new Int32Array(n).fill(-1);
+  const idx = new Map<string, number[]>(); // coarse grid of anchors
+  const cellKey = (p: LatLon, dx = 0, dy = 0) =>
+    `${Math.floor(p.lat / 0.005) + dy},${Math.floor(p.lon / 0.008) + dx}`;
+  for (const i of order) {
+    const st = feed.stations[i];
+    search: for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
         for (const k of idx.get(cellKey(st, dx, dy)) ?? []) {
-          const other = feed.stations[k];
-          if (feedOf(other) === feedOf(st)) continue;
-          if (haversine(other, st) > CROSS_FEED_JOIN_M) continue;
-          if (!similarStationNames(other.name, st.name)) continue;
+          const anchor = feed.stations[k];
+          if (feedOf(anchor) === feedOf(st)) continue;
+          if (haversine(anchor, st) > CROSS_FEED_JOIN_M) continue;
+          if (!similarStationNames(anchor.name, st.name)) continue;
           target[i] = k;
-          break;
+          break search;
         }
       }
     }
-    if (target[i] >= 0) return;
+    if (target[i] >= 0) continue;
     target[i] = i;
-    keep.push(i);
     const key = cellKey(st);
     let b = idx.get(key);
     if (!b) idx.set(key, (b = []));
     b.push(i);
-  });
-  if (keep.length === feed.stations.length) return feed;
-  const newIndex = new Map(keep.map((old, n) => [old, n]));
+  }
+  const keep = [...Array(n).keys()].filter((i) => target[i] === i);
+  if (keep.length === n) return feed;
+  const newIndex = new Map(keep.map((old, j) => [old, j]));
   const stations: Station[] = keep.map((old) => ({ ...feed.stations[old], stops: [], routes: [] }));
   feed.stations.forEach((st, i) => {
     const dest = stations[newIndex.get(target[i])!];

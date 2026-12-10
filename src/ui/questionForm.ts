@@ -247,7 +247,7 @@ export function questionForm(
         WEATHER_METRICS.map((m) => ({ value: m.key, label: m.label })),
         (v) => (d.metric = v),
       ),
-      el("div", { class: "muted" }, "Uses current conditions from Open-Meteo at your spot and across every zone still possible."),
+      el("div", { class: "muted" }, `Uses current conditions from Open-Meteo at your spot and across every zone still possible. Tell the hider your reading came from Open-Meteo. Places within ${WEATHER_METRICS.find((m) => m.key === d.metric)?.tolerance}${WEATHER_METRICS.find((m) => m.key === d.metric)?.unit} of your reading are kept either way.`),
     );
   }
   if (d.type === "transit-line") {
@@ -303,7 +303,10 @@ export function questionForm(
             if (q.type === "weather") {
               const metric = WEATHER_METRICS.find((m) => m.key === q.metric)!;
               const alive = state.grid?.zoneAliveFraction();
-              const pts = thinPoints(state.zones.filter((_, i) => !alive || alive[i] > 0));
+              const pts = thinPoints(
+                state.zones.filter((_, i) => !alive || alive[i] > 0),
+                state.settings.size === "large" ? 8000 : 2000,
+              );
               msg.className = "status";
               msg.textContent = `Fetching ${metric.label.toLowerCase()} for ${pts.length + 1} places...`;
               try {

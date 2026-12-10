@@ -67,6 +67,11 @@ tens of thousands of bus stops, you will probably want **Hiding zones can be
 at: rail, metro, tram and ferry stations only**, so buses count for getting
 around but zones sit at proper stations, as on the show.
 
+Expert Mode weather questions use live readings from
+[Open-Meteo](https://open-meteo.com), whose free API is for non-commercial
+use. Each location counts towards its rate limits, so readings are thinned
+to one per 2 km (8 km in large games).
+
 ## How it works
 
 See [docs/design.md](docs/design.md) for the design, and
