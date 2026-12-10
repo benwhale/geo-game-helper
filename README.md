@@ -27,9 +27,15 @@ npm test
 npm run build    # static site in dist/
 ```
 
-1. Download a GTFS zip for the game area (Transitland or the Mobility
-   Database list feeds for most cities and many countries, and see UK
-   timetables below) and load it. You can load several at once.
+1. **In England**, when the app is served by its own server (`npm run dev`,
+   `npm run phone`, `vite preview` or the Docker setup), you can skip this
+   step: set the start point and press Calculate, and the server fetches
+   the timetables and places for that area (see
+   [Automatic timetables](#automatic-timetables-england)). Otherwise, or for
+   National Rail and other countries, download a GTFS zip for the game area
+   (Transitland or the Mobility Database list feeds for most cities and
+   many countries, and see UK timetables below) and load it. You can load
+   several at once.
 2. Pick the game size, date, start time and start point, then
    **Calculate reachable zones**.
 3. Optionally **Load from OpenStreetMap** to fetch museums, parks, hospitals
@@ -145,6 +151,43 @@ game clock you can pause, speed up (up to 60x) or skip forward.
 The game is stored as a list of actions (`src/core/sim/game.ts`) that
 every browser replays, so a relay server for over-the-internet play only
 has to pass actions along (see `Transport` in `src/core/sim/share.ts`).
+
+## Automatic timetables (England)
+
+Browsers cannot download the Bus Open Data Service feeds themselves: the
+site sends no CORS headers and the files are hundreds of megabytes. So
+the app's own server does it (`server/timetables.ts`, a Vite plugin, so
+it runs wherever the app is served with Vite, including the Docker setup):
+
+1. When you press Calculate, the app asks for the BODS regions around the
+   start point (London only for a London game; Manchester touches the
+   North West, Yorkshire and East Midlands).
+2. The server downloads each region's GTFS (at most once a day; BODS
+   updates daily), cuts it down to the game day and about 35 km around the
+   start (15 km small, 100 km large), and caches the result.
+3. The app loads those small zips (London: 75 MB instead of 333 MB) and
+   then fetches places from OpenStreetMap for the same area.
+
+Measured on a cloud machine: the first London game of the day took about
+a minute on the server (most of it cutting the 1.6 GB of stop times), and
+later London games are ready in about 8 seconds. Downloads depend on your
+connection (London 333 MB, North West 245 MB, South East 420 MB).
+Changing the date or moving the start point outside the area fetches
+again. Zips you load yourself are never replaced.
+
+The cache lives in `.cache/timetables` or `$TIMETABLE_CACHE` (the Docker
+setup keeps it on its volume). Cut-down days are kept to 2 GB in total and
+deleted after a week or when their region is downloaded again. Each region
+you have played in stays as one full download (300 to 420 MB each) so it
+can be cut again without re-downloading. Only one day is cut at a time, so
+the server needs about 1 GB of memory at most. Only the app itself can ask
+for timetables: requests from other websites are refused.
+
+For a large game the app takes every region the whole area touches. For
+small and medium games it takes the regions within 15 km of the start
+(the London feed already includes the routes out of London).
+
+Not covered: National Rail, Scotland and Wales. Load those as zips.
 
 ## UK timetables
 

@@ -12,6 +12,8 @@ services:
     environment:
       BRANCH: main
       UPDATE_INTERVAL: "300"
+      # Downloaded timetables live on the volume, outside the source tree.
+      TIMETABLE_CACHE: /data/timetables
     volumes:
       - data:/data
 volumes:

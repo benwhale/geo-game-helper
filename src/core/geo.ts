@@ -82,3 +82,13 @@ export function bboxOf(points: Iterable<LatLon>, padM = 0): BBox {
   }
   return { minLat, minLon, maxLat, maxLon };
 }
+
+/** Round a box outward to a 0.05° grid, so nearby games share a cache entry. */
+export function snapBox(b: BBox): BBox {
+  const step = 0.05;
+  const down = (v: number) => Math.floor(v / step + 1e-9) * step;
+  const up = (v: number) => Math.ceil(v / step - 1e-9) * step;
+  const r = (v: number) => Math.round(v * 100) / 100;
+  return { minLat: r(down(b.minLat)), minLon: r(down(b.minLon)), maxLat: r(up(b.maxLat)), maxLon: r(up(b.maxLon)) };
+}
+

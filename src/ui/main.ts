@@ -6,7 +6,7 @@ import { applyQuestion, CandidateGrid, type Zone } from "../core/candidates";
 import { scoreZones, type ZoneDifficulty } from "../core/difficulty";
 import { gtfsFeatureSets, isNonBusStation, type FeatureSet } from "../core/features";
 import { effectivePreset, formatDistance, PRESETS, RULESETS, type GameSize, type Ruleset } from "../core/game";
-import { bboxOf, MILE_M, type LatLon } from "../core/geo";
+import { bboxOf, MILE_M, offset, snapBox, type BBox, type LatLon } from "../core/geo";
 import {
   addDays,
   buildTimetable,
@@ -76,6 +76,12 @@ export interface AppState {
   feedName: string;
   /** The zips the feed came from, kept to reload it for another date. */
   feedFiles: { name: string; data: Uint8Array }[] | null;
+  /** Set when the timetable was fetched for an area by the app's server. */
+  feedArea: { bbox: BBox; date: string } | null;
+  /** The app's server can fetch timetables (not on the static build). */
+  serverTimetables: boolean;
+  /** Game area the OpenStreetMap places were last fetched for. */
+  placesArea: string;
   tt: Timetable | null;
   sets: Map<string, FeatureSet>;
   result: ReachResult | null;
@@ -99,6 +105,9 @@ const state: AppState = {
   feed: null,
   feedName: "",
   feedFiles: null,
+  feedArea: loadJson<{ bbox: BBox; date: string }>("feedArea") ?? null,
+  serverTimetables: false,
+  placesArea: "",
   tt: null,
   sets: new Map(),
   result: null,
@@ -414,7 +423,78 @@ function walkOpts() {
   };
 }
 
-async function loadFeeds(files: { name: string; data: Uint8Array }[], store: boolean) {
+// ------------------------------------------------- timetables from the server
+
+/** Half-width of the area fetched around the start point, per game size. */
+const AREA_KM: Record<GameSize, number> = { small: 15, medium: 35, large: 100 };
+
+function gameArea(origin: LatLon, halfKm = AREA_KM[state.settings.size]): BBox {
+  const km = halfKm * 1000;
+  const sw = offset(origin, -km, -km);
+  const ne = offset(origin, km, km);
+  return { minLat: sw.lat, minLon: sw.lon, maxLat: ne.lat, maxLon: ne.lon };
+}
+
+const boxQuery = (b: BBox) =>
+  `minLat=${b.minLat.toFixed(4)}&minLon=${b.minLon.toFixed(4)}&maxLat=${b.maxLat.toFixed(4)}&maxLon=${b.maxLon.toFixed(4)}`;
+
+/** Whether the server-fetched timetable covers this start point and day. */
+function areaCovers(origin: LatLon): boolean {
+  const a = state.feedArea;
+  if (!a || a.date !== serviceDate()) return false;
+  const need = gameArea(origin);
+  const e = 1e-6;
+  return (
+    need.minLat >= a.bbox.minLat - e &&
+    need.maxLat <= a.bbox.maxLat + e &&
+    need.minLon >= a.bbox.minLon - e &&
+    need.maxLon <= a.bbox.maxLon + e
+  );
+}
+
+/** Ask the app's server for the timetables around the start point. */
+async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
+  const bbox = gameArea(origin);
+  const date = serviceDate();
+  try {
+    setStatus("Finding timetables for this area...");
+    // Pick regions by the area near the start only: a London game then needs
+    // just the London feed (which has the routes out of London too) rather
+    // than three regions. The timetable itself covers the whole area.
+    // Large games pick regions from the whole area: a 3-hour hider can reach
+    // buses that never enter the start's region.
+    const pickKm = state.settings.size === "large" ? AREA_KM.large : 15;
+    const r = await fetch(`api/timetables/regions?${boxQuery(gameArea(origin, pickKm))}`);
+    if (!r.ok) throw new Error(await r.text());
+    const { regions } = (await r.json()) as { regions: string[] };
+    if (!regions.length) {
+      setStatus("No timetables for this area: automatic timetables cover England only. Load a GTFS zip instead.", true);
+      return false;
+    }
+    const files: { name: string; data: Uint8Array }[] = [];
+    for (const [k, region] of regions.entries()) {
+      const name = region.replace(/_/g, " ");
+      setStatus(
+        `Getting the ${name} timetable (${k + 1} of ${regions.length}). The first time each day your server downloads it from the Bus Open Data Service, which can take a few minutes...`,
+      );
+      const res = await fetch(`api/timetables/${region}.zip?date=${date}&${boxQuery(bbox)}`);
+      if (!res.ok) throw new Error(`${name}: ${await res.text()}`);
+      files.push({ name: `${name} ${state.settings.date}`, data: new Uint8Array(await res.arrayBuffer()) });
+    }
+    // The server rounds the area outward; remember what it actually served.
+    await loadFeeds(files, true, { bbox: snapBox(bbox), date });
+    return !!state.feed && state.feedArea !== null;
+  } catch (e) {
+    setStatus(`Could not get timetables: ${(e as Error).message}`, true);
+    return false;
+  }
+}
+
+async function loadFeeds(
+  files: { name: string; data: Uint8Array }[],
+  store: boolean,
+  area: { bbox: BBox; date: string } | null = null,
+) {
   const names = files.map((f) => f.name).join(", ");
   setStatus(`Reading ${names}...`);
   await nextFrame();
@@ -437,6 +517,8 @@ async function loadFeeds(files: { name: string; data: Uint8Array }[], store: boo
     state.feed = feed;
     state.feedName = names;
     state.feedFiles = files;
+    state.feedArea = area;
+    saveJson("feedArea", area);
     state.tt = null;
     for (const key of ["station", "rail-station"]) state.sets.delete(key);
     for (const s of gtfsFeatureSets(feed)) state.sets.set(s.key, s);
@@ -463,8 +545,13 @@ const fmtDate = (d: string) => `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8
 
 async function calculate() {
   const s = state.settings;
-  if (!state.feed) return setStatus("Load a GTFS timetable first", true);
   if (!s.origin) return setStatus("Set the hider's start point on the map first", true);
+  // With the app's server, timetables follow the start point and date.
+  // A zip the user loaded themselves is never replaced.
+  if (state.serverTimetables && (!state.feed || state.feedArea) && !areaCovers(s.origin)) {
+    if (!(await fetchAreaTimetables(s.origin))) return;
+  }
+  if (!state.feed) return setStatus("Load a GTFS timetable first", true);
   if (!feedCoversDay(state.feed, serviceDate()) && state.feedFiles) {
     await loadFeeds(state.feedFiles, false);
     if (!state.feed || !feedCoversDay(state.feed, serviceDate())) return;
@@ -515,6 +602,11 @@ async function calculate() {
   setStatus(`${state.zones.length} hiding zones reachable by ${formatTime(hideEnd)}. Scoring them...`);
   await nextFrame();
   scoreDifficulty();
+  // Fetch places for the same area once, so questions work straight away.
+  if (state.feedArea && state.placesArea !== JSON.stringify(state.feedArea.bbox)) {
+    state.placesArea = JSON.stringify(state.feedArea.bbox);
+    await loadPlaces();
+  }
 }
 
 function scoreDifficulty() {
@@ -642,10 +734,20 @@ function setupSection(): HTMLElement {
     "div",
     {},
     step(1, "Timetable"),
+    state.serverTimetables
+      ? el(
+          "div",
+          { class: "muted" },
+          el("strong", {}, "Automatic in England: "),
+          "set the hider's start point below and press Calculate. Your server fetches the bus, tram and Tube timetables and the map places around it.",
+        )
+      : null,
     el(
       "div",
       { class: "muted" },
-      "Load a GTFS zip for the game area. Most cities publish one: search ",
+      state.serverTimetables
+        ? "Or use your own GTFS zips (for National Rail, or outside England). Search "
+        : "Load a GTFS zip for the game area. Most cities publish one: search ",
       el("a", { href: "https://www.transit.land/operators", target: "_blank" }, "Transitland"),
       " or the ",
       el("a", { href: "https://mobilitydatabase.org", target: "_blank" }, "Mobility Database"),
@@ -1215,8 +1317,18 @@ const sim = createSim({
 render();
 
 // Reload the last timetable so a page refresh mid-game keeps working.
+// Is this served by the app's own server, which can fetch timetables?
+const serverCheck = fetch("api/timetables")
+  .then((r) => r.ok && (r.headers.get("content-type") ?? "").includes("json"))
+  .catch(() => false)
+  .then((ok) => {
+    state.serverTimetables = ok;
+    render();
+  });
+
 loadFile("gtfs").then(async (f) => {
+  await serverCheck;
   if (!f?.files?.length) return;
-  await loadFeeds(f.files, false);
+  await loadFeeds(f.files, false, loadJson<{ bbox: BBox; date: string }>("feedArea") ?? null);
   if (state.settings.origin) await calculate();
 });
