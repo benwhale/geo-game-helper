@@ -27,7 +27,7 @@ import {
 import { DEFAULT_WALK, journeyTo, reach, reachableStations, type ReachResult } from "../core/router";
 import { COMPASS, photoTarget, rollPhoto, type Compass, type PhotoRoll } from "../core/photo";
 import { CellLayer } from "./cellLayer";
-import { el, field, options } from "./dom";
+import { el, field, filePicker, options } from "./dom";
 import { questionForm } from "./questionForm";
 import { loadFile, loadJson, saveFile, saveJson } from "./store";
 import { createSim } from "./sim";
@@ -651,19 +651,17 @@ function setupSection(): HTMLElement {
       el("a", { href: "https://mobilitydatabase.org", target: "_blank" }, "Mobility Database"),
       ".",
     ),
-    el("input", {
-      type: "file",
+    filePicker({
+      label: "Choose GTFS zips",
       accept: ".zip",
       multiple: true,
-      onchange: async (e: Event) => {
-        const list = [...((e.target as HTMLInputElement).files ?? [])];
-        if (!list.length) return;
+      current: state.feedName,
+      onFiles: async (list) => {
         const files = await Promise.all(list.map(async (f) => ({ name: f.name, data: new Uint8Array(await f.arrayBuffer()) })));
         await loadFeeds(files, true);
       },
     }),
     el("div", { class: "muted" }, "You can pick several zips, such as a bus feed and a rail feed. Big national feeds: trim them first (see the README)."),
-    state.feed ? el("div", { class: "muted" }, `Using ${state.feedName}`) : null,
 
     step(2, "Game"),
     field(
@@ -798,24 +796,13 @@ function setupSection(): HTMLElement {
       { class: "muted" },
       "Museums, parks, hospitals and so on, for matching, measuring and tentacle questions. Stations come from the timetable.",
     ),
-    el(
-      "div",
-      { class: "row", style: "margin-top:6px" },
-      el("button", { onclick: loadPlaces }, "Load from OpenStreetMap"),
-      el(
-        "label",
-        { style: "margin:0" },
-        el("span", {}, "or GeoJSON file"),
-        el("input", {
-          type: "file",
-          accept: ".json,.geojson",
-          onchange: (e: Event) => {
-            const f = (e.target as HTMLInputElement).files?.[0];
-            if (f) loadPlacesFile(f);
-          },
-        }),
-      ),
-    ),
+    el("button", { class: "wide", onclick: loadPlaces }, "Load from OpenStreetMap"),
+    el("div", { class: "or" }, "or use your own"),
+    filePicker({
+      label: "Choose GeoJSON",
+      accept: ".json,.geojson",
+      onFiles: ([f]) => loadPlacesFile(f),
+    }),
     el(
       "div",
       { class: "muted" },

@@ -35,7 +35,7 @@ import { decodeGame, encodeGame, isSavedGame, mergeActions, type SavedGame, type
 import { nearbyPhoto } from "../core/sim/photos";
 import { describeTrip, planTrip, type Trip } from "../core/sim/travel";
 import type { CellLayer } from "./cellLayer";
-import { el, field, options } from "./dom";
+import { el, field, filePicker, options } from "./dom";
 import type { AppState } from "./main";
 import { loadJson, saveJson } from "./store";
 import { categoryStyle, COLORS, icon, ICONS } from "./theme";
@@ -864,12 +864,12 @@ export function createSim(host: SimHost) {
           "Take the photo, or pick a view in Street View near your spot and save a screenshot. Then attach it here.",
         ),
         el("a", { href: streetViewLink(pos), target: "_blank" }, "Open Street View at my spot"),
-        el("input", {
-          type: "file",
+        filePicker({
+          label: "Attach photo",
           accept: "image/*",
-          onchange: async (e: Event) => {
-            const f = (e.target as HTMLInputElement).files?.[0];
-            if (f) photoDraft.image = await shrinkImage(f);
+          current: photoDraft.image?.startsWith("data:") ? "Photo attached" : undefined,
+          onFiles: async ([f]) => {
+            photoDraft.image = await shrinkImage(f);
             host.render();
           },
         }),
