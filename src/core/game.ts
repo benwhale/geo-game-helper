@@ -124,6 +124,8 @@ export const RULESETS: Record<Ruleset, RulesetInfo> = {
       "Largest inland body of water",
       "Largest coastal body of water",
       "Widest street in the zone",
+      "Three buildings visible from the station",
+      "Random location (rolled direction and distance from the station, and facing)",
     ],
   },
 };

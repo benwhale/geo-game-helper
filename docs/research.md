@@ -100,6 +100,13 @@ a guess.
 * Tallest building, now "over 4 storeys" (or none)
 * Largest body of water, split into inland and coastal versions
 * Widest street in the zone
+* Three buildings visible from the station
+* **Random location (new):** the card rolls a direction from the station
+  (e.g. SE), a distance from the station (e.g. 200 ft) and a facing
+  direction (e.g. SW). The hider panel has a helper that rolls or takes
+  these and marks the spot and facing on the map. The range of distances on
+  the card isn't known, so the roller uses multiples of 100 ft inside the
+  zone.
 
 The menu shows 21 photo icons, so this list is incomplete. Photos can't
 narrow the map, so they are listed for reference only.

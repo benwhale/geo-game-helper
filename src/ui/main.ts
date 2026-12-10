@@ -23,6 +23,7 @@ import {
   type Question,
 } from "../core/questions";
 import { DEFAULT_WALK, journeyTo, reach, reachableStations, type ReachResult } from "../core/router";
+import { COMPASS, photoTarget, rollPhoto, type Compass, type PhotoRoll } from "../core/photo";
 import { CellLayer } from "./cellLayer";
 import { el, field, options } from "./dom";
 import { questionForm } from "./questionForm";
@@ -83,6 +84,7 @@ export interface AppState {
   status: string;
   error: boolean;
   lastPoint: LatLon | null;
+  photoRoll: PhotoRoll;
 }
 
 const state: AppState = {
@@ -104,6 +106,7 @@ const state: AppState = {
   status: "",
   error: false,
   lastPoint: null,
+  photoRoll: { direction: "N", distanceFt: 200, facing: "N" },
 };
 
 const persist = () => {
@@ -249,6 +252,27 @@ function drawMap() {
       });
       circle.addTo(zoneLayer);
     });
+    if (state.selected !== null && RULESETS[s.ruleset].photos) {
+      const z = state.zones[state.selected];
+      const { stand, ahead } = photoTarget(z, state.photoRoll);
+      L.polyline(
+        [
+          [z.lat, z.lon],
+          [stand.lat, stand.lon],
+        ],
+        { color: "#555", weight: 1.5, dashArray: "4 4", renderer },
+      ).addTo(markerLayer);
+      L.polyline(
+        [
+          [stand.lat, stand.lon],
+          [ahead.lat, ahead.lon],
+        ],
+        { color: "#c0262d", weight: 3, renderer },
+      ).addTo(markerLayer);
+      L.circleMarker([stand.lat, stand.lon], { radius: 6, color: "#c0262d", fillColor: "#fff", fillOpacity: 1, renderer })
+        .bindTooltip(`Photo spot, facing ${state.photoRoll.facing}`)
+        .addTo(markerLayer);
+    }
   } else {
     cellLayer.setGrid(state.grid);
     const frac = state.grid?.zoneAliveFraction();
@@ -778,6 +802,57 @@ function journeyCard(i: number): HTMLElement | null {
   );
 }
 
+function photoCard(i: number): HTMLElement {
+  const z = state.zones[i];
+  const r = state.photoRoll;
+  const compass = (value: Compass, set: (c: Compass) => void) =>
+    el(
+      "select",
+      { onchange: (e: Event) => (set((e.target as HTMLSelectElement).value as Compass), render()) },
+      options(
+        COMPASS.map((c) => ({ value: c, label: c })),
+        value,
+      ),
+    );
+  const { stand } = photoTarget(z, r);
+  return el(
+    "div",
+    { class: "card" },
+    el("strong", {}, "Photo of a random location"),
+    el("div", { class: "muted" }, `Enter what the card rolled, or roll here. The spot is marked on the map from ${z.name}.`),
+    el(
+      "div",
+      { class: "row" },
+      field("Direction", compass(r.direction, (c) => (r.direction = c))),
+      field(
+        "Distance (ft)",
+        el("input", {
+          type: "number",
+          step: "50",
+          value: String(r.distanceFt),
+          onchange: (e: Event) => ((r.distanceFt = Number((e.target as HTMLInputElement).value)), render()),
+        }),
+      ),
+      field("Facing", compass(r.facing, (c) => (r.facing = c))),
+    ),
+    el(
+      "div",
+      { class: "pick" },
+      el("code", {}, `Stand at ${stand.lat.toFixed(5)}, ${stand.lon.toFixed(5)}`),
+      el(
+        "button",
+        {
+          onclick: () => {
+            state.photoRoll = rollPhoto(z.radiusM);
+            render();
+          },
+        },
+        "Roll",
+      ),
+    ),
+  );
+}
+
 function hiderSection(): HTMLElement {
   if (!state.result) {
     return el("div", { class: "muted" }, "Set up the game above and calculate to see your hiding options.");
@@ -824,6 +899,7 @@ function hiderSection(): HTMLElement {
       ),
     ),
     state.selected !== null ? journeyCard(state.selected) : null,
+    state.selected !== null && RULESETS[state.settings.ruleset].photos ? photoCard(state.selected) : null,
     el(
       "ul",
       { class: "list" },

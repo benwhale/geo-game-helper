@@ -176,3 +176,19 @@ describe("weather", () => {
     expect(thinPoints(pts).length).toBeLessThanOrEqual(7);
   });
 });
+
+import { photoTarget, rollPhoto, FOOT_M } from "../src/core/photo";
+import { haversine } from "../src/core/geo";
+describe("random photo location", () => {
+  it("places the spot by direction and distance from the station", () => {
+    const { stand, ahead } = photoTarget(ORIGIN, { direction: "SE", distanceFt: 200, facing: "SW" });
+    expect(haversine(ORIGIN, stand)).toBeCloseTo(200 * FOOT_M, 0);
+    expect(stand.lat).toBeLessThan(ORIGIN.lat);
+    expect(stand.lon).toBeGreaterThan(ORIGIN.lon);
+    expect(ahead.lat).toBeLessThan(stand.lat);
+    expect(ahead.lon).toBeLessThan(stand.lon);
+  });
+  it("rolls inside the zone", () => {
+    for (let i = 0; i < 50; i++) expect(rollPhoto(400).distanceFt * FOOT_M).toBeLessThanOrEqual(400);
+  });
+});
