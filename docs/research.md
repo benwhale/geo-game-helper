@@ -53,6 +53,25 @@ and utilities as matching.
 Tentacle subjects: museums, libraries, movie theatres, hospitals (1 mi);
 metro lines, zoos, aquariums, amusement parks (15 mi, large only).
 
+### The hider deck
+
+From the card list at jet-lag-web.pages.dev/cards and its rule pages:
+
+* Time bonuses: 25, 15, 10, 3 and 2 cards worth 5, 10, 15, 20 and 30 min
+  in large games. Each card prints three values, and the small and medium
+  values used here (2/4/6/8/12 and 3/6/9/12/18) are my reading of the
+  physical cards, not confirmed from the site. They count only if still
+  in hand when the hider is found.
+* Powerups: Veto (4), Randomize (4), Discard 1 Draw 2 (4), Discard 2 Draw 3
+  (4), Draw 1 Expand 1 (2), Duplicate (2), Move (1).
+* 24 curses, one each. Casting costs vary by game size and are printed
+  on the cards, which the site doesn't list, so the simulator leaves costs
+  to the players. Its curse texts are paraphrases.
+* Hand limit 6 (Draw 1 Expand 1 raises it); over the limit, play or discard
+  at once. Answers are due within 5 min, photos 10 min (20 in large games).
+* Expert Mode's deck isn't known yet; the simulator uses the home game deck
+  with Expert Mode's draw rules.
+
 ### Hide + Seek: Italy (season 20, "Expert Mode")
 
 Premiered in cinemas on 5 December 2026 and is now airing on Nebula: a

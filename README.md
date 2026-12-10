@@ -38,6 +38,37 @@ npm run build    # static site in dist/
    (`museum`, `park`, `hospital`, ... see `src/core/poi.ts`).
 4. Switch between **I'm hiding** and **I'm seeking**.
 
+## Playing a simulated game
+
+The **Play a game** tab runs a whole round on the real timetable with a
+game clock you can pause, speed up (up to 60x) or skip forward.
+
+* **Against the computer:** it picks one of the harder zones it can reach,
+  rides there, hides somewhere in the zone and answers every question
+  truthfully about 90 game seconds after you ask. It can't take photos,
+  so photo questions get the nearest geotagged photo on Wikimedia Commons.
+* **Against a person:** pick "A person" as the hider. Open the page in a
+  second tab or window and it joins the same game live; one side plays
+  Hider and the other Seekers (or play both yourself with "Both"). The
+  hider gets the true answer worked out for them and sends it. For
+  photos they can take one or pick a view in Street View and attach it.
+* **Travel:** "Travel to..." plans the fastest timetable journey to where
+  you click and moves you along it as the clock runs. "I'm here" and
+  "GPS" set your position directly, for playing in the real world.
+* **Rules:** one question at a time, each asked once, answer deadlines,
+  draw and keep per question, a 6-card hand, time bonuses that count only
+  when still in hand, Veto, Randomize, Discard/Draw, Draw 1 Expand 1,
+  Duplicate and Move. Curses are physical challenges, so casting one shows
+  its effect to the seekers and they mark it cleared. The endgame starts
+  when the seekers are in the zone and off transit; you find the hider by
+  getting within 30 m.
+* **Game codes:** "Copy game code" snapshots the whole game as text to
+  load on another device.
+
+The game is stored as a list of actions (`src/core/sim/game.ts`) that
+every browser replays, so a relay server for over-the-internet play only
+has to pass actions along (see `Transport` in `src/core/sim/share.ts`).
+
 ## UK timetables
 
 UK games are the priority. Useful sources (check each licence; most are the
@@ -86,4 +117,8 @@ See [docs/design.md](docs/design.md) for the design, and
 * `src/core/questions.ts`: each question type as a predicate on a point.
 * `src/core/difficulty.ts`: a simulated greedy seeker that scores each zone.
 * `src/core/trim.ts`, `scripts/trim-gtfs.ts`: streaming GTFS trimmer.
-* `src/ui/`: the Leaflet map and panels.
+* `src/core/sim/`: the simulated game: hider deck (`cards.ts`), timetable
+  journeys with positions over time (`travel.ts`), the rules as a replayable
+  action log (`game.ts`), the question menu (`menu.ts`), the computer hider
+  (`bot.ts`) and game codes and sync (`share.ts`).
+* `src/ui/`: the Leaflet map and panels (`sim.ts` for the Play tab).

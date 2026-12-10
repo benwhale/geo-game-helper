@@ -1,0 +1,285 @@
+import { describe, expect, it } from "vitest";
+import { buildTimetable } from "../src/core/gtfs";
+import { DEFAULT_WALK, reach, reachableStations } from "../src/core/router";
+import { gtfsFeatureSets } from "../src/core/features";
+import { haversine, offset } from "../src/core/geo";
+import type { Zone } from "../src/core/candidates";
+import { fullDeck, CARD_TYPES, drawRule, POWERUPS } from "../src/core/sim/cards";
+import { planTrip, tripPosition } from "../src/core/sim/travel";
+import {
+  cardType,
+  hiddenSeconds,
+  hideEnd,
+  phase,
+  positionOf,
+  replay,
+  timeBonusMin,
+  type Action,
+  type ActionBody,
+  type SimConfig,
+} from "../src/core/sim/game";
+import { botActions, type BotContext } from "../src/core/sim/bot";
+import { questionMenu, randomReplacement } from "../src/core/sim/menu";
+import { encodeGame, decodeGame } from "../src/core/sim/share";
+import { DATE, ORIGIN, toyFeed } from "./fixture";
+
+const feed = toyFeed();
+const tt = buildTimetable(feed, DATE);
+const sets = new Map(gtfsFeatureSets(feed).map((s) => [s.key, s]));
+const START = 8 * 3600;
+
+const config: SimConfig = {
+  id: "test",
+  seed: 42,
+  size: "small",
+  ruleset: "standard",
+  date: DATE,
+  startTime: START,
+  hidingMin: 30,
+  zoneRadiusM: 400,
+  origin: ORIGIN,
+  zoneStations: "all",
+  hider: "computer",
+  foundRadiusM: 30,
+  walk: DEFAULT_WALK,
+};
+
+function zones(): Zone[] {
+  const r = reach(tt, ORIGIN, START, hideEnd(config), DEFAULT_WALK);
+  return reachableStations(r).map(({ station, arrival }) => ({
+    station,
+    name: feed.stations[station].name,
+    lat: feed.stations[station].lat,
+    lon: feed.stations[station].lon,
+    radiusM: config.zoneRadiusM,
+    arrival,
+  }));
+}
+
+/** A tiny game driver: actions with increasing ids. */
+function game(cfg = config) {
+  const actions: Action[] = [];
+  let n = 0;
+  return {
+    actions,
+    state: () => replay(cfg, actions),
+    act(at: number, body: ActionBody, by: Action["by"] = "seeker") {
+      const a = { ...body, at, by, id: `a${String(n++).padStart(4, "0")}` } as Action;
+      actions.push(a);
+      const s = replay(cfg, actions);
+      const rej = s.rejected.find((r) => r.id === a.id);
+      return rej?.reason ?? null;
+    },
+  };
+}
+
+describe("deck", () => {
+  it("has the home game's card counts", () => {
+    const deck = fullDeck();
+    const count = (kind: string) => deck.filter((c) => CARD_TYPES.find((t) => t.key === c.key)!.kind === kind).length;
+    expect(count("time")).toBe(55);
+    expect(count("powerup")).toBe(21);
+    expect(count("curse")).toBe(24);
+  });
+  it("draws per the rules", () => {
+    expect(drawRule("standard", "tentacles", true)).toEqual({ draw: 4, keep: 2 });
+    expect(drawRule("standard", "matching", false)).toEqual({ draw: 3, keep: 1 });
+    expect(drawRule("expert", "matching", false)).toEqual({ draw: 4, keep: 2 });
+    expect(drawRule("expert", "radar", true)).toEqual({ draw: 2, keep: 1 });
+  });
+});
+
+describe("travel", () => {
+  it("rides the timetable and interpolates positions", () => {
+    const to = feed.stations.find((s) => s.name === "Delta")!;
+    const trip = planTrip(tt, ORIGIN, to, START, DEFAULT_WALK);
+    expect(trip.legs.some((l) => l.mode === "ride" && l.label === "R1")).toBe(true);
+    // R1 leaves Alpha at 08:00 and reaches Delta at 08:09.
+    expect(trip.arrive).toBeLessThanOrEqual(START + 9 * 60 + 1);
+    const mid = tripPosition(trip, START + 4 * 60);
+    expect(mid.leg?.mode).toBe("ride");
+    const end = tripPosition(trip, trip.arrive + 60);
+    expect(haversine(end.pos, to)).toBeLessThan(1);
+    expect(end.leg).toBeNull();
+  });
+  it("walks when that is quicker", () => {
+    const near = offset(ORIGIN, 200, 0);
+    const trip = planTrip(tt, ORIGIN, near, START, DEFAULT_WALK);
+    expect(trip.legs).toHaveLength(1);
+    expect(trip.legs[0].mode).toBe("walk");
+  });
+});
+
+describe("game", () => {
+  const ctx: BotContext = { tt, sets, zones: zones(), difficulty: null };
+
+  /** Let the computer hider act at time t until it has nothing to do. */
+  function runBot(g: ReturnType<typeof game>, t: number) {
+    for (let i = 0; i < 10; i++) {
+      const acts = botActions(g.state(), ctx, t);
+      if (!acts.length) return;
+      for (const a of acts) expect(g.act(t, a, "hider")).toBeNull();
+    }
+  }
+
+  it("plays a whole round against the computer hider", () => {
+    const g = game();
+    runBot(g, START);
+    let s = g.state();
+    expect(s.hider.trip).not.toBeNull();
+    expect(s.hider.trip!.arrive).toBeLessThanOrEqual(hideEnd(config));
+    expect(phase(s, START + 60)).toBe("hiding");
+
+    // Seekers can't leave early.
+    expect(g.act(START + 60, { type: "place", who: "seeker", pos: ORIGIN })).toMatch(/wait/);
+
+    const t1 = hideEnd(config);
+    runBot(g, t1);
+    s = g.state();
+    expect(s.hider.zone).not.toBeNull();
+    expect(phase(s, t1)).toBe("seeking");
+
+    // Ask a radar question; one at a time.
+    const menu = questionMenu("small", "standard", sets, "station");
+    const radar = menu.find((m) => m.template.startsWith("radar:"))!;
+    expect(g.act(t1 + 10, { type: "ask", q: radar.make(ORIGIN, { id: "q1" }) })).toBeNull();
+    const other = menu.filter((m) => m.category === "radar")[1];
+    expect(g.act(t1 + 20, { type: "ask", q: other.make(ORIGIN, { id: "q2" }) })).toMatch(/Wait/);
+
+    runBot(g, t1 + 200);
+    s = g.state();
+    const q1 = s.questions.find((q) => q.id === "q1")!;
+    expect(q1.status).toBe("answered");
+    const hiderPos = positionOf(s, "hider", t1 + 200).pos;
+    const radius = (q1.question as { radiusM: number }).radiusM;
+    expect(q1.answer).toBe(haversine(hiderPos, ORIGIN) <= radius ? "yes" : "no");
+    // The computer kept one of the two cards it drew.
+    expect(s.hider.hand.length).toBe(1);
+    expect(s.hider.pendingDraws).toHaveLength(0);
+    // Asked once only.
+    expect(g.act(t1 + 300, { type: "ask", q: radar.make(ORIGIN, { id: "q3" }) })).toMatch(/already/);
+
+    // Walk to the hider's spot, start the endgame and find them.
+    const spot = positionOf(g.state(), "hider", t1 + 400).pos;
+    expect(g.act(t1 + 400, { type: "place", who: "seeker", pos: spot })).toBeNull();
+    expect(g.act(t1 + 401, { type: "endgame" })).toBeNull();
+    expect(phase(g.state(), t1 + 402)).toBe("endgame");
+    expect(g.act(t1 + 402, { type: "travel", who: "hider", trip: { legs: [], depart: 0, arrive: 0 } }, "hider")).toMatch(
+      /endgame/,
+    );
+    expect(g.act(t1 + 500, { type: "search", pos: offset(spot, 200, 0) })).toBeNull();
+    expect(g.state().foundAt).toBeUndefined();
+    expect(g.act(t1 + 600, { type: "search", pos: offset(spot, 10, 0) })).toBeNull();
+    s = g.state();
+    expect(s.foundAt).toBe(t1 + 600);
+    expect(hiddenSeconds(s, t1 + 9999)).toBe(600);
+  });
+
+  it("handles veto, randomize and powerups", () => {
+    const g = game({ ...config, hider: "human", seed: 7 });
+    const t1 = hideEnd(config);
+    const station = feed.stations.find((x) => x.name === "Bravo")!;
+    expect(g.act(START + 60, { type: "place", who: "hider", pos: station }, "hider")).toBeNull();
+    expect(g.act(t1, { type: "lockZone", zone: { station: 1, name: "Bravo", lat: station.lat, lon: station.lon } }, "hider")).toBeNull();
+
+    // Give the hider a hand by answering photo questions (1 keep 1) until
+    // a veto and a randomize show up.
+    const menu = questionMenu("small", "standard", sets, "station");
+    let t = t1;
+    const s0 = g.state();
+    const vetoId = s0.deck.find((id) => cardType(id).key === POWERUPS.veto)!;
+    expect(vetoId).toBeDefined();
+    let k = 0;
+    while (!g.state().hider.hand.includes(vetoId) && k < 200) {
+      const s = g.state();
+      const d = s.hider.pendingDraws[0];
+      if (d) {
+        const pick = d.cards.includes(vetoId) ? vetoId : d.cards[0];
+        expect(g.act(++t, { type: "keep", cards: [pick] }, "hider")).toBeNull();
+        if (s.hider.hand.length >= 5) g.act(++t, { type: "discard", cards: [g.state().hider.hand[0]] }, "hider");
+        continue;
+      }
+      // Reuse templates by inventing unique photo prompts.
+      const q = { id: `p${k}`, category: "photo" as const, template: `photo:x${k}`, label: "Photo", photo: "x" };
+      expect(g.act(++t, { type: "ask", q })).toBeNull();
+      expect(g.act(++t, { type: "answer", qid: q.id, answer: null, photo: { note: "hi" } }, "hider")).toBeNull();
+      k++;
+    }
+    expect(g.state().hider.hand).toContain(vetoId);
+
+    const radar = menu.find((m) => m.category === "radar")!;
+    expect(g.act(++t, { type: "ask", q: radar.make(ORIGIN, { id: "r1" }) })).toBeNull();
+    expect(g.act(++t, { type: "veto", qid: "r1", card: vetoId }, "hider")).toBeNull();
+    let s = g.state();
+    expect(s.questions.find((q) => q.id === "r1")!.status).toBe("vetoed");
+    expect(s.asked).toContain(radar.template);
+    expect(s.hider.pendingDraws).toHaveLength(0);
+
+    // Randomize picks another radar distance.
+    const repl = randomReplacement(menu, s.asked, radar, () => 0.5)!;
+    expect(repl.category).toBe("radar");
+    expect(repl.template).not.toBe(radar.template);
+  });
+
+  it("scores time bonuses with a duplicate", () => {
+    const s = replay(config, []);
+    const deck = fullDeck();
+    const big = deck.find((c) => c.key === "time-5")!.id;
+    const small = deck.find((c) => c.key === "time-1")!.id;
+    const dup = deck.find((c) => c.key === POWERUPS.duplicate)!.id;
+    s.hider.hand = [big, small];
+    expect(timeBonusMin(s)).toBe(12 + 2);
+    s.hider.hand = [big, small, dup];
+    expect(timeBonusMin(s)).toBe(12 + 12 + 2);
+  });
+
+  it("replays identically and survives export", () => {
+    const g = game();
+    runBot(g, START);
+    runBot(g, hideEnd(config));
+    const code = encodeGame({ config, actions: g.actions });
+    const back = decodeGame(code);
+    expect(JSON.stringify(replay(back.config, back.actions))).toBe(JSON.stringify(g.state()));
+  });
+});
+
+describe("computer photos", () => {
+  it("picks the nearest geotagged image", async () => {
+    const { nearbyPhoto } = await import("../src/core/sim/photos");
+    const near = offset(ORIGIN, 50, 0);
+    const far = offset(ORIGIN, 300, 0);
+    const body = {
+      query: {
+        pages: {
+          1: { title: "File:Far.jpg", coordinates: [far], imageinfo: [{ thumburl: "far.jpg", descriptionurl: "p1" }] },
+          2: { title: "File:Near.JPG", coordinates: [near], imageinfo: [{ thumburl: "near.jpg", descriptionurl: "p2" }] },
+          3: { title: "File:Map.svg", coordinates: [ORIGIN], imageinfo: [{ thumburl: "map.png" }] },
+        },
+      },
+    };
+    let url = "";
+    const fake = (async (u: string) => {
+      url = u;
+      return { ok: true, json: async () => body };
+    }) as unknown as typeof fetch;
+    const p = await nearbyPhoto(ORIGIN, 400, fake);
+    expect(p?.image).toBe("near.jpg");
+    expect(p?.title).toBe("Near.JPG");
+    expect(url).toContain("ggsradius=400");
+  });
+});
+
+describe("zone lock", () => {
+  it("stops a late hider at the station", () => {
+    const g = game({ ...config, hider: "human" });
+    const delta = feed.stations.find((x) => x.name === "Delta")!;
+    const beyond = offset(delta, 3000, 0);
+    const trip = planTrip(tt, ORIGIN, beyond, START, DEFAULT_WALK);
+    expect(trip.arrive).toBeGreaterThan(hideEnd(config));
+    expect(g.act(START, { type: "travel", who: "hider", trip }, "hider")).toBeNull();
+    const zone = { station: 3, name: "Delta", lat: delta.lat, lon: delta.lon };
+    expect(g.act(hideEnd(config), { type: "lockZone", zone }, "system")).toBeNull();
+    const s = g.state();
+    expect(haversine(positionOf(s, "hider", hideEnd(config) + 600).pos, delta)).toBeLessThan(config.zoneRadiusM);
+  });
+});

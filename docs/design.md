@@ -86,10 +86,35 @@ a heuristic: seekers move, and real seekers are not perfect.
 * Places for matching, measuring and tentacles: fetched live from the
   Overpass API for the current map area, or loaded from a GeoJSON file.
 
+### Simulated games
+
+A game is a config (rules, start, seed) plus an ordered list of actions:
+clock changes, travel, questions, answers, cards played. `replay()` folds
+the actions into the state, checking each against the rules, so every
+browser that has the same actions sees the same game. The deck is shuffled
+from the seed, and anything non-deterministic (weather readings, the
+replacement question for Randomize, photos) is stored inside the action
+that introduced it.
+
+Journeys are stored with every point and time along them, so positions
+can be worked out at any game time without the timetable. The game clock
+is an anchor (game time at a real time, speed, paused) that is itself an
+action, so both players share it.
+
+Sync uses a `Transport` with a BroadcastChannel implementation (tabs on
+one device). Actions have unique ids and merge by union, ordered by game
+time then id. A WebSocket or WebRTC relay can implement the same
+interface for remote play. Secrets are hidden by the UI, not by
+cryptography: the log holds the hider's moves, so a determined seeker
+could read them in developer tools.
+
 ### Not in the first version
 
 * Admin division, coastline, border and sea level questions (need polygon
   data; the predicate mechanism supports them once loaded).
 * Real walking network routing (OSM). Straight line times detour is used.
 * Expert Mode presets, once its exact rules are known.
-* Card effects (curses, time bonuses).
+* Curse effects (they are real-world challenges; the simulator shows them
+  and the seekers clear them by hand). Overflowing Chalice's extra draws
+  are not applied.
+* A computer seeker, and a relay server for remote play.

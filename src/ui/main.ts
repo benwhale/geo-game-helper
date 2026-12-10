@@ -28,6 +28,7 @@ import { CellLayer } from "./cellLayer";
 import { el, field, options } from "./dom";
 import { questionForm } from "./questionForm";
 import { loadFile, loadJson, saveFile, saveJson } from "./store";
+import { createSim } from "./sim";
 
 // ---------------------------------------------------------------- state
 
@@ -67,7 +68,7 @@ const defaults: Settings = {
 
 export interface AppState {
   settings: Settings;
-  tab: "hider" | "seeker";
+  tab: "hider" | "seeker" | "play";
   feed: GtfsFeed | null;
   feedName: string;
   tt: Timetable | null;
@@ -89,7 +90,7 @@ export interface AppState {
 
 const state: AppState = {
   settings: { ...defaults, ...loadJson<Partial<Settings>>("settings") },
-  tab: loadJson<"hider" | "seeker">("tab") ?? "hider",
+  tab: loadJson<AppState["tab"]>("tab") ?? "hider",
   feed: null,
   feedName: "",
   tt: null,
@@ -227,6 +228,11 @@ function drawMap() {
       .addTo(markerLayer);
   }
   const stats = difficultyStats();
+  if (state.tab === "play") {
+    sim.draw();
+    return;
+  }
+  sim.draw();
   if (state.tab === "hider") {
     cellLayer.setGrid(null);
     const start = state.result?.startTime ?? 0;
@@ -428,6 +434,7 @@ async function calculate() {
   const seek = reach(state.tt, s.origin, hideEnd, hideEnd + s.seekerHorizonMin * 60, walkOpts());
   state.seekerEta = Float64Array.from(state.zones, (z) => seek.stationArrival[z.station]);
   state.grid = new CandidateGrid(state.zones);
+  sim.zonesChanged();
   const bb = bboxOf([s.origin, ...state.zones], s.zoneRadiusM);
   map.fitBounds([
     [bb.minLat, bb.minLon],
@@ -1055,7 +1062,7 @@ function render() {
     el(
       "div",
       { class: "tabs" },
-      (["hider", "seeker"] as const).map((t) =>
+      (["hider", "seeker", "play"] as const).map((t) =>
         el(
           "button",
           {
@@ -1066,18 +1073,32 @@ function render() {
               render();
             },
           },
-          t === "hider" ? "I'm hiding" : "I'm seeking",
+          t === "hider" ? "I'm hiding" : t === "seeker" ? "I'm seeking" : "Play a game",
         ),
       ),
     ),
     el("div", { id: "status", class: state.error ? "status error" : "status" }, state.status),
     el("details", { open: !state.result }, el("summary", {}, "Game setup"), setupSection()),
-    el("h2", {}, state.tab === "hider" ? "Where can I hide?" : "Where could they be?"),
-    state.tab === "hider" ? hiderSection() : seekerSection(),
+    el("h2", {}, { hider: "Where can I hide?", seeker: "Where could they be?", play: "Simulated game" }[state.tab]),
+    state.tab === "hider" ? hiderSection() : state.tab === "seeker" ? seekerSection() : sim.section(),
   );
   panel.scrollTop = scroll;
   drawMap();
 }
+
+const sim = createSim({
+  state,
+  map,
+  renderer,
+  cellLayer,
+  render: () => render(),
+  setStatus,
+  pick: pickOnMap,
+  locate,
+  calculate,
+  walkOpts,
+  stationSetKey,
+});
 
 render();
 

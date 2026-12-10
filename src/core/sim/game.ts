@@ -1,0 +1,518 @@
+import type { GameSize, Ruleset } from "../game";
+import { haversine, type LatLon } from "../geo";
+import type { Question } from "../questions";
+import type { WalkOptions } from "../router";
+import {
+  answerLimitMin,
+  CARD_BY_KEY,
+  drawRule,
+  fullDeck,
+  POWERUPS,
+  rng,
+  shuffle,
+  type Category,
+} from "./cards";
+import { tripPosition, type Trip } from "./travel";
+
+/**
+ * A simulated Hide + Seek round, kept as a config plus an ordered list of
+ * actions. Every client rebuilds the same state by replaying the actions,
+ * so the game can be saved, exported, or shared between two browsers just
+ * by exchanging actions. Nothing here touches the network or the DOM.
+ */
+export interface SimConfig {
+  id: string;
+  seed: number;
+  size: GameSize;
+  ruleset: Ruleset;
+  /** Service date, YYYYMMDD. */
+  date: string;
+  /** Hider leaves, seconds after midnight. */
+  startTime: number;
+  hidingMin: number;
+  zoneRadiusM: number;
+  origin: LatLon;
+  zoneStations: "all" | "non-bus";
+  /** Who plays the hider. */
+  hider: "computer" | "human";
+  /** A search this close to the hider's spot finds them. */
+  foundRadiusM: number;
+  walk: WalkOptions;
+}
+
+export type Role = "hider" | "seeker";
+
+export interface SimZone extends LatLon {
+  station: number;
+  name: string;
+}
+
+export interface AskedQuestion {
+  id: string;
+  category: Category;
+  /** Each template ("radar:8046", "matching:museum") can be asked once. */
+  template: string;
+  label: string;
+  /** For computable questions: the question with a placeholder answer. */
+  question?: Question;
+  /** For photo questions: what to photograph. */
+  photo?: string;
+}
+
+export interface PhotoAnswer {
+  /** Image as a data: URL or a web URL. */
+  image?: string;
+  note?: string;
+  /** Where the image came from, when it isn't the hider's own. */
+  credit?: { title: string; url: string };
+}
+
+export type SimQuestionStatus = "travelling" | "pending" | "answered" | "vetoed" | "randomized";
+
+export interface SimQuestion extends AskedQuestion {
+  askedAt: number;
+  status: SimQuestionStatus;
+  deadline?: number;
+  answeredAt?: number;
+  answer?: string | null;
+  /** Hider's own reading for weather questions. */
+  hiderValue?: number;
+  photoAnswer?: PhotoAnswer;
+}
+
+export type ActionBody =
+  | { type: "clock"; speed: number; paused: boolean; anchorReal: number }
+  | { type: "travel"; who: Role; trip: Trip }
+  | { type: "place"; who: Role; pos: LatLon }
+  | { type: "lockZone"; zone: SimZone }
+  | { type: "ask"; q: AskedQuestion }
+  | { type: "thermometerEnd"; qid: string; to: LatLon }
+  | { type: "answer"; qid: string; answer: string | null; hiderValue?: number; photo?: PhotoAnswer }
+  | { type: "veto"; qid: string; card: number }
+  | { type: "randomize"; qid: string; card: number; replacement: AskedQuestion }
+  | { type: "keep"; cards: number[] }
+  | { type: "discard"; cards: number[] }
+  | { type: "play"; card: number; as?: number; discard?: number[] }
+  | { type: "clearCurse"; card: number }
+  | { type: "moveDone"; zone: SimZone }
+  | { type: "endgame" }
+  | { type: "search"; pos: LatLon };
+
+export type Action = ActionBody & {
+  /** Unique id, also the tie-break for ordering. */
+  id: string;
+  /** Game time the action happened, seconds after midnight. */
+  at: number;
+  by: Role | "system";
+};
+
+export interface Traveller {
+  /** Position when the current trip started (or when placed). */
+  pos: LatLon;
+  trip: Trip | null;
+}
+
+export interface LogEntry {
+  at: number;
+  /** Who can see it: the hider only, or everyone. */
+  visible: "all" | "hider";
+  text: string;
+}
+
+export interface SimState {
+  config: SimConfig;
+  clock: { anchorGame: number; anchorReal: number; speed: number; paused: boolean };
+  hider: Traveller & {
+    zone: SimZone | null;
+    hand: number[];
+    maxHand: number;
+    /** Draws waiting for the hider to choose what to keep, oldest first. */
+    pendingDraws: { cards: number[]; keep: number }[];
+    moving: { since: number } | null;
+    pausedS: number;
+  };
+  seeker: Traveller;
+  deck: number[];
+  discardPile: number[];
+  reshuffles: number;
+  questions: SimQuestion[];
+  asked: string[];
+  curses: { card: number; castAt: number; clearedAt?: number }[];
+  endgameAt?: number;
+  foundAt?: number;
+  searches: { at: number; pos: LatLon; distM: number }[];
+  log: LogEntry[];
+  /** Actions the rules did not allow, with the reason (for debugging). */
+  rejected: { id: string; reason: string }[];
+}
+
+export const hideEnd = (c: SimConfig) => c.startTime + c.hidingMin * 60;
+
+export function cardName(id: number): string {
+  const key = fullDeck()[id]?.key;
+  return CARD_BY_KEY.get(key ?? "")?.name ?? `Card ${id}`;
+}
+const DECK = fullDeck();
+export const cardType = (id: number) => CARD_BY_KEY.get(DECK[id]?.key ?? "")!;
+
+export function initialState(config: SimConfig, realNow = 0): SimState {
+  return {
+    config,
+    clock: { anchorGame: config.startTime, anchorReal: realNow, speed: 1, paused: true },
+    hider: {
+      pos: config.origin,
+      trip: null,
+      zone: null,
+      hand: [],
+      maxHand: 6,
+      pendingDraws: [],
+      moving: null,
+      pausedS: 0,
+    },
+    seeker: { pos: config.origin, trip: null },
+    deck: shuffle(
+      DECK.map((c) => c.id),
+      rng(config.seed),
+    ),
+    discardPile: [],
+    reshuffles: 0,
+    questions: [],
+    asked: [],
+    curses: [],
+    searches: [],
+    log: [],
+    rejected: [],
+  };
+}
+
+/** Game time now, from the clock anchor and the real time in ms. */
+export function gameNow(s: SimState, realNow: number): number {
+  const c = s.clock;
+  return c.paused ? c.anchorGame : c.anchorGame + ((realNow - c.anchorReal) / 1000) * c.speed;
+}
+
+export function positionOf(s: SimState, who: Role, t: number): { pos: LatLon; riding: boolean; route?: number; line?: string } {
+  const tr = who === "hider" ? s.hider : s.seeker;
+  if (!tr.trip) return { pos: tr.pos, riding: false };
+  const { pos, leg } = tripPosition(tr.trip, t);
+  return { pos, riding: leg?.mode === "ride", route: leg?.route, line: leg?.label };
+}
+
+export type Phase = "hiding" | "seeking" | "moving" | "endgame" | "found";
+
+export function phase(s: SimState, t: number): Phase {
+  if (s.foundAt !== undefined) return "found";
+  if (s.endgameAt !== undefined) return "endgame";
+  if (s.hider.moving) return "moving";
+  if (!s.hider.zone || t < hideEnd(s.config)) return "hiding";
+  return "seeking";
+}
+
+export const isPositive = (answer: string | null | undefined) =>
+  answer === "yes" || answer === "hotter" || answer === "higher" || answer === "closer";
+
+export function openQuestion(s: SimState): SimQuestion | undefined {
+  return s.questions.find((q) => q.status === "pending" || q.status === "travelling");
+}
+
+export function activeCurses(s: SimState) {
+  return s.curses.filter((c) => c.clearedAt === undefined);
+}
+
+/** Time bonus in minutes from the hider's hand (a Duplicate doubles the biggest). */
+export function timeBonusMin(s: SimState): number {
+  const mins = s.hider.hand
+    .map((id) => cardType(id))
+    .filter((c) => c.kind === "time")
+    .map((c) => c.minutes![s.config.size])
+    .sort((a, b) => b - a);
+  const dups = s.hider.hand.filter((id) => cardType(id).key === POWERUPS.duplicate).length;
+  let total = mins.reduce((a, b) => a + b, 0);
+  for (let i = 0; i < dups && i < mins.length; i++) total += mins[i];
+  return total;
+}
+
+/** Seconds the hider stayed hidden (excluding Move pauses), at time t or when found. */
+export function hiddenSeconds(s: SimState, t: number): number {
+  const end = s.foundAt ?? t;
+  return Math.max(0, end - hideEnd(s.config) - s.hider.pausedS - (s.hider.moving ? end - s.hider.moving.since : 0));
+}
+
+// ------------------------------------------------------------------ reducer
+
+class Reject extends Error {}
+const must = (cond: unknown, reason: string) => {
+  if (!cond) throw new Reject(reason);
+};
+
+function draw(s: SimState, n: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (s.deck.length === 0) {
+      if (s.discardPile.length === 0) break;
+      s.reshuffles++;
+      s.deck = shuffle(s.discardPile, rng(s.config.seed + s.reshuffles * 7919));
+      s.discardPile = [];
+    }
+    out.push(s.deck.shift()!);
+  }
+  return out;
+}
+
+function removeFromHand(s: SimState, ids: number[]) {
+  for (const id of ids) {
+    const i = s.hider.hand.indexOf(id);
+    must(i >= 0, `${cardName(id)} is not in the hand`);
+    s.hider.hand.splice(i, 1);
+  }
+}
+
+function settle(tr: Traveller, t: number) {
+  if (tr.trip) {
+    tr.pos = tripPosition(tr.trip, t).pos;
+    if (t >= tr.trip.arrive) tr.trip = null;
+  }
+}
+
+function addQuestion(s: SimState, q: AskedQuestion, at: number) {
+  const thermo = q.category === "thermometer" && q.question?.type === "thermometer";
+  s.questions.push({
+    ...q,
+    askedAt: at,
+    status: thermo ? "travelling" : "pending",
+    deadline: thermo ? undefined : at + answerLimitMin(q.category, s.config.size) * 60,
+  });
+}
+
+function applyAction(s: SimState, a: Action): void {
+  const t = a.at;
+  const ph = phase(s, t);
+  const log = (text: string, visible: LogEntry["visible"] = "all") => s.log.push({ at: t, text, visible });
+  switch (a.type) {
+    case "clock":
+      s.clock = { anchorGame: t, anchorReal: a.anchorReal, speed: a.speed, paused: a.paused };
+      return;
+    case "travel":
+    case "place": {
+      const tr = a.who === "hider" ? s.hider : s.seeker;
+      if (a.who === "seeker") {
+        must(t >= hideEnd(s.config), "Seekers wait at the start until the hiding period ends");
+        must(ph !== "moving", "Seekers must stay put while the hider moves");
+      } else {
+        must(ph !== "endgame" && ph !== "found", "The hider can't move in the endgame");
+        if (ph === "seeking") {
+          const z = s.hider.zone!;
+          must(a.type === "place" && haversine(a.pos, z) <= s.config.zoneRadiusM, "After hiding, stay inside your zone");
+        }
+      }
+      settle(tr, t);
+      if (a.type === "travel") {
+        tr.trip = a.trip;
+        log(`${a.who === "hider" ? "Hider" : "Seekers"} set off`, a.who === "hider" ? "hider" : "all");
+      } else {
+        tr.trip = null;
+        tr.pos = a.pos;
+      }
+      return;
+    }
+    case "lockZone":
+      if (s.hider.zone) return; // already locked (another client got there first)
+      must(t >= hideEnd(s.config), "The hiding period has not ended");
+      settle(s.hider, t);
+      s.hider.trip = null;
+      // Whoever is still on the way when time runs out stops at the station.
+      if (haversine(s.hider.pos, a.zone) > s.config.zoneRadiusM) s.hider.pos = { lat: a.zone.lat, lon: a.zone.lon };
+      s.hider.zone = a.zone;
+      log(`Hiding period over. Hider's zone is ${a.zone.name}.`, "hider");
+      log("Hiding period over. Seekers, go!");
+      return;
+    case "ask": {
+      must(ph === "seeking" || ph === "endgame", "Questions can be asked once the hiding period is over");
+      must(!openQuestion(s), "Wait for the answer to the last question first");
+      must(!s.asked.includes(a.q.template), "That question has already been asked");
+      s.asked.push(a.q.template);
+      addQuestion(s, a.q, t);
+      log(`Seekers asked: ${a.q.label}`);
+      return;
+    }
+    case "thermometerEnd": {
+      const q = s.questions.find((x) => x.id === a.qid);
+      must(q && q.status === "travelling" && q.question?.type === "thermometer", "No thermometer in progress");
+      q!.question = { ...(q!.question as Extract<Question, { type: "thermometer" }>), to: a.to };
+      q!.status = "pending";
+      q!.deadline = t + answerLimitMin("thermometer", s.config.size) * 60;
+      log("Seekers finished their thermometer");
+      return;
+    }
+    case "answer": {
+      const q = s.questions.find((x) => x.id === a.qid);
+      must(q && q.status === "pending", "No such question waiting for an answer");
+      q!.status = "answered";
+      q!.answeredAt = t;
+      q!.answer = a.answer;
+      q!.hiderValue = a.hiderValue;
+      q!.photoAnswer = a.photo;
+      log(`Hider answered ${q!.label}${q!.category === "photo" ? " with a photo" : `: ${a.answer ?? "not in reach"}`}`);
+      const rule = drawRule(s.config.ruleset, q!.category, isPositive(a.answer));
+      const cards = draw(s, rule.draw);
+      if (cards.length) s.hider.pendingDraws.push({ cards, keep: Math.min(rule.keep, cards.length) });
+      return;
+    }
+    case "veto":
+    case "randomize": {
+      const q = s.questions.find((x) => x.id === a.qid);
+      must(q && q.status === "pending", "No such question waiting for an answer");
+      must(cardType(a.card)?.key === (a.type === "veto" ? POWERUPS.veto : POWERUPS.randomize), "Wrong card");
+      removeFromHand(s, [a.card]);
+      s.discardPile.push(a.card);
+      q!.status = a.type === "veto" ? "vetoed" : "randomized";
+      q!.answeredAt = t;
+      if (a.type === "veto") {
+        log(`Hider vetoed ${q!.label}`);
+      } else {
+        // A randomized question does not count as asked.
+        s.asked = s.asked.filter((x) => x !== q!.template);
+        must(!s.asked.includes(a.replacement.template), "Replacement already asked");
+        s.asked.push(a.replacement.template);
+        addQuestion(s, a.replacement, t);
+        log(`Hider randomized ${q!.label}. New question: ${a.replacement.label}`);
+      }
+      return;
+    }
+    case "keep": {
+      const d = s.hider.pendingDraws[0];
+      must(d, "Nothing to keep");
+      must(a.cards.length === d.keep && a.cards.every((c) => d.cards.includes(c)), `Keep exactly ${d.keep}`);
+      s.hider.pendingDraws.shift();
+      s.hider.hand.push(...a.cards);
+      s.discardPile.push(...d.cards.filter((c) => !a.cards.includes(c)));
+      log(`Hider kept ${a.cards.map(cardName).join(", ")}`, "hider");
+      return;
+    }
+    case "discard":
+      removeFromHand(s, a.cards);
+      s.discardPile.push(...a.cards);
+      log(`Hider discarded ${a.cards.map(cardName).join(", ")}`, "hider");
+      return;
+    case "play": {
+      must(s.hider.hand.includes(a.card), "Card not in hand");
+      let effect = cardType(a.card);
+      if (effect.key === POWERUPS.duplicate) {
+        must(a.as !== undefined && a.as !== a.card && s.hider.hand.includes(a.as), "Choose a card in hand to copy");
+        effect = cardType(a.as!);
+      }
+      must(effect.kind !== "time", "Time bonuses can't be played");
+      must(effect.key !== POWERUPS.veto && effect.key !== POWERUPS.randomize, "Play that on a question");
+      const others = s.hider.hand.filter((c) => c !== a.card && c !== a.as);
+      switch (effect.key) {
+        case POWERUPS.discard1:
+        case POWERUPS.discard2: {
+          const n = effect.key === POWERUPS.discard1 ? 1 : 2;
+          must(a.discard?.length === n && a.discard.every((c) => others.includes(c)), `Choose ${n} other card(s) to discard`);
+          removeFromHand(s, [a.card, ...a.discard!]);
+          s.discardPile.push(a.card, ...a.discard!);
+          s.hider.hand.push(...draw(s, n + 1));
+          break;
+        }
+        case POWERUPS.expand:
+          removeFromHand(s, [a.card]);
+          s.discardPile.push(a.card);
+          s.hider.maxHand++;
+          s.hider.hand.push(...draw(s, 1));
+          break;
+        case POWERUPS.move: {
+          must(ph === "seeking", "Move can only be played after hiding and before the endgame");
+          const zone = s.hider.zone!;
+          s.discardPile.push(...s.hider.hand);
+          s.hider.hand = [];
+          s.hider.moving = { since: t };
+          s.hider.zone = null;
+          log(`Hider played Move and is changing zone. Their station was ${zone.name}. Seekers must wait.`);
+          return;
+        }
+        default: {
+          // A curse.
+          removeFromHand(s, [a.card]);
+          s.curses.push({ card: a.card, castAt: t });
+          log(`Hider cast ${effect.name}: ${effect.text}`);
+          return;
+        }
+      }
+      log(`Hider played ${effect.name}`, "hider");
+      return;
+    }
+    case "clearCurse": {
+      const c = s.curses.find((x) => x.card === a.card && x.clearedAt === undefined);
+      must(c, "No such active curse");
+      c!.clearedAt = t;
+      s.discardPile.push(a.card);
+      log(`Seekers cleared ${cardName(a.card)}`);
+      return;
+    }
+    case "moveDone":
+      must(s.hider.moving, "The hider is not moving");
+      settle(s.hider, t);
+      s.hider.trip = null;
+      s.hider.pausedS += t - s.hider.moving!.since;
+      s.hider.moving = null;
+      if (haversine(s.hider.pos, a.zone) > s.config.zoneRadiusM) s.hider.pos = { lat: a.zone.lat, lon: a.zone.lon };
+      s.hider.zone = a.zone;
+      log(`Hider's new zone is ${a.zone.name}.`, "hider");
+      log("Hider has settled into a new zone. Seekers, carry on.");
+      return;
+    case "endgame":
+      if (s.endgameAt !== undefined) return;
+      must(ph === "seeking", "Not in the seeking phase");
+      s.endgameAt = t;
+      log("Seekers are in the hiding zone and off transit: endgame! The hider must stay put.");
+      return;
+    case "search": {
+      must(ph === "seeking" || ph === "endgame", "Nothing to search for yet");
+      const hiderPos = positionOf(s, "hider", t).pos;
+      const distM = haversine(a.pos, hiderPos);
+      s.searches.push({ at: t, pos: a.pos, distM });
+      if (distM <= s.config.foundRadiusM) {
+        s.foundAt = t;
+        log("Seekers found the hider!");
+      } else {
+        log("Seekers searched a spot: nobody there.");
+      }
+      return;
+    }
+  }
+}
+
+export function compareActions(a: Action, b: Action): number {
+  return a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/** Rebuild the game state from its config and actions (sorted by time). */
+export function replay(config: SimConfig, actions: Action[]): SimState {
+  const s = initialState(config);
+  for (const a of [...actions].sort(compareActions)) {
+    try {
+      applyAction(s, a);
+    } catch (e) {
+      if (e instanceof Reject) s.rejected.push({ id: a.id, reason: e.message });
+      else throw e;
+    }
+  }
+  return s;
+}
+
+/** Apply one more action on top of a state (must not be earlier than the last). */
+export function step(s: SimState, a: Action): string | null {
+  try {
+    applyAction(s, a);
+    return null;
+  } catch (e) {
+    if (e instanceof Reject) return e.message;
+    throw e;
+  }
+}
+
+/** Check an action against the rules without changing anything. */
+export function validate(config: SimConfig, actions: Action[], a: Action): string | null {
+  const s = replay(config, actions);
+  return step(s, a);
+}
