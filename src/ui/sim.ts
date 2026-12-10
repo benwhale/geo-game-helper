@@ -375,15 +375,20 @@ export function createSim(host: SimHost) {
       const avoid = feed ? feed.stations.filter((st) => haversine(st, pos) <= 3000).map((st) => st.name) : [];
       if (s.hider.zone) avoid.push(s.hider.zone.name);
       const p = await nearbyPhoto(pos, game.config.zoneRadiusM, fetch, avoid);
-      // Embed the image itself so its address (which holds the file name) isn't shown.
-      const image = p ? ((await imageAsDataUrl(p.image)) ?? p.image) : undefined;
-      photo = p
+      // Embed the image itself, re-encoded, so neither its address (which
+      // holds the file name) nor its metadata reaches the seekers. If that
+      // fails, send no image rather than the address.
+      const raw = p ? await imageAsDataUrl(p.image) : null;
+      const image = raw ? await reencodeImage(raw).catch(() => undefined) : undefined;
+      photo = p && image
         ? {
             image,
             note: "The computer can't take photos: this is a geotagged photo from Wikimedia Commons near where it's hiding.",
             credit: { title: p.title, url: p.page, author: p.author, license: p.license },
           }
-        : { note: "The computer can't take photos, and there are no geotagged photos near it on Wikimedia Commons." };
+        : p
+          ? { note: "The computer can't take photos, and it couldn't download a photo from near where it's hiding." }
+          : { note: "The computer can't take photos, and there are no geotagged photos near it on Wikimedia Commons." };
     } catch (e) {
       photo = { note: `The computer couldn't fetch a nearby photo (${(e as Error).message}).` };
     }
@@ -1398,20 +1403,29 @@ export function createSim(host: SimHost) {
 async function shrinkImage(file: File, maxPx = 800): Promise<string> {
   const url = URL.createObjectURL(file);
   try {
-    const img = new Image();
-    await new Promise((res, rej) => {
-      img.onload = res;
-      img.onerror = rej;
-      img.src = url;
-    });
-    const k = Math.min(1, maxPx / Math.max(img.width, img.height));
-    const c = document.createElement("canvas");
-    c.width = Math.round(img.width * k);
-    c.height = Math.round(img.height * k);
-    c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
-    return c.toDataURL("image/jpeg", 0.7);
+    return await reencodeImage(url, maxPx, 0.7);
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+/**
+ * Draw an image onto a canvas and encode it again as JPEG. This drops all
+ * EXIF/XMP metadata (which can hold a description or GPS position) and
+ * caps the size.
+ */
+async function reencodeImage(src: string, maxPx = 800, quality = 0.85): Promise<string> {
+  const img = new Image();
+  await new Promise((res, rej) => {
+    img.onload = res;
+    img.onerror = rej;
+    img.src = src;
+  });
+  const k = Math.min(1, maxPx / Math.max(img.width, img.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(img.width * k);
+  c.height = Math.round(img.height * k);
+  c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", quality);
 }
 

@@ -106,7 +106,9 @@ one device). Actions have unique ids and merge by union, ordered by game
 time then id. A WebSocket or WebRTC relay can implement the same
 interface for remote play. Secrets are hidden by the UI, not by
 cryptography: the log holds the hider's moves, so a determined seeker
-could read them in developer tools.
+could read them in developer tools. The same goes for the title and link of
+a computer hider's Commons photo: the UI shows only the author and licence
+until the round ends, but the action (and so game codes) still holds them.
 
 ### Not in the first version
 
