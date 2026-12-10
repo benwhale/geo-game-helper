@@ -38,6 +38,32 @@ npm run build    # static site in dist/
    (`museum`, `park`, `hospital`, ... see `src/core/poi.ts`).
 4. Switch between **I'm hiding** and **I'm seeking**.
 
+### On your phone, served from your computer
+
+Phones only allow location access on HTTPS pages, so the easiest way to use
+it during a game is to serve it from your computer over
+[Tailscale](https://tailscale.com):
+
+1. Install Tailscale on the computer and the phone, signed in to the same
+   account.
+2. On the computer, run:
+
+   ```sh
+   npm install
+   npm run phone
+   ```
+
+   This builds the app, serves it with `vite preview`, and puts it behind
+   `tailscale serve`, which gives it a real HTTPS certificate on your
+   `*.ts.net` name. It prints the URL to open on the phone, such as
+   `https://my-pc.tailnet-name.ts.net/`.
+3. The first time, Tailscale prints a link to turn on Serve (HTTPS) for your
+   tailnet. Open it, approve, and the command carries on.
+
+Press Ctrl+C to stop; that also removes the Tailscale serve config. Use
+`npm run phone -- --dev` to serve the dev server with live reload instead.
+Only devices on your tailnet can reach it; nothing is public.
+
 ## UK timetables
 
 UK games are the priority. Useful sources (check each licence; most are the

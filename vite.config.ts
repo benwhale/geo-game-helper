@@ -3,4 +3,8 @@ import { defineConfig } from "vite";
 // Relative base so the build works from any path, such as GitHub Pages.
 export default defineConfig({
   base: "./",
+  // Allow Tailscale hostnames (*.ts.net) so `npm run phone` works through
+  // `tailscale serve`, which forwards the phone's Host header.
+  server: { allowedHosts: [".ts.net"] },
+  preview: { allowedHosts: [".ts.net"], port: 4173, strictPort: true },
 });
