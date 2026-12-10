@@ -64,6 +64,15 @@ Press Ctrl+C to stop; that also removes the Tailscale serve config. Use
 `npm run phone -- --dev` to serve the dev server with live reload instead.
 Only devices on your tailnet can reach it; nothing is public.
 
+The phone has its own browser storage, so load the timetable (ideally a
+trimmed zip from `npm run trim`) and any places file **on the phone**.
+Nothing is shared from the computer's browser.
+
+If the script is killed without a chance to clean up (for example the
+window is closed), the serve config can stay on. Check it with
+`tailscale serve status` and clear it with `tailscale serve reset`. Stopping
+also turns off anything else this machine serves on HTTPS port 443.
+
 ## UK timetables
 
 UK games are the priority. Useful sources (check each licence; most are the

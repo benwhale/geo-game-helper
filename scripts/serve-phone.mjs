@@ -8,6 +8,8 @@
 // Press Ctrl+C to stop. That also removes the Tailscale serve config.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 
 const PORT = 4173;
 const dev = process.argv.includes("--dev");
@@ -50,21 +52,29 @@ if (!dev) run("npm", ["run", "build"]);
 // The first time, Tailscale may print a link to turn on HTTPS for your tailnet.
 run(tailscale, ["serve", "--bg", "--yes", String(PORT)], { shell: false });
 
+// Run Vite's own script with this Node directly (no shell or npx), so that
+// stopping it stops Vite itself on every OS, including Windows.
+// (vite/bin isn't in Vite's package exports, so go via its package.json.)
+const require = createRequire(import.meta.url);
+const vitePkg = require.resolve("vite/package.json");
+const viteBin = join(dirname(vitePkg), require(vitePkg).bin.vite);
 const viteArgs = dev
-  ? ["vite", "--port", String(PORT), "--strictPort"]
-  : ["vite", "preview", "--port", String(PORT), "--strictPort"];
-const server = spawn("npx", viteArgs, { stdio: "inherit", shell: process.platform === "win32" });
+  ? [viteBin, "--port", String(PORT), "--strictPort"]
+  : [viteBin, "preview", "--port", String(PORT), "--strictPort"];
+const server = spawn(process.execPath, viteArgs, { stdio: "inherit" });
 
 console.log(`\nOpen this on your phone (it must be signed in to Tailscale):\n\n  https://${host}/\n`);
 
 let stopped = false;
-function stop() {
+function stop(code = 0) {
   if (stopped) return;
   stopped = true;
+  // Note: this turns off everything served on :443 from this machine.
   spawnSync(tailscale, ["serve", "--https=443", "off"], { stdio: "inherit" });
-  server.kill();
-  process.exit(0);
+  if (server.exitCode === null) server.kill();
+  process.exit(code);
 }
-process.on("SIGINT", stop);
-process.on("SIGTERM", stop);
-server.on("exit", stop);
+process.on("SIGINT", () => stop(0));
+process.on("SIGTERM", () => stop(0));
+// If Vite stops by itself (for example "port in use"), pass its exit code on.
+server.on("exit", (code) => stop(code ?? 1));
