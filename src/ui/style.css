@@ -60,3 +60,11 @@ input[type="file"] { padding: 3px; }
 .legend { display: flex; gap: 6px; align-items: center; font-size: 11px; color: var(--muted); }
 .legend i { display: inline-block; width: 40px; height: 8px; border-radius: 4px; }
 .banner { background: #fff6e0; border: 1px solid #f0d9a0; border-radius: 6px; padding: 6px 8px; font-size: 12px; margin: 6px 0; }
+textarea { font: inherit; padding: 5px 6px; border: 1px solid var(--line); border-radius: 6px; }
+.sim-clock strong { font-variant-numeric: tabular-nums; }
+.photo img { max-width: 100%; border-radius: 6px; margin-top: 4px; display: block; }
+.cardrow { display: flex; gap: 6px; align-items: flex-start; cursor: default !important; }
+.cardrow input[type="checkbox"] { width: auto; margin-top: 3px; }
+.cardrow.time { border-left: 3px solid var(--ok); }
+.cardrow.powerup { border-left: 3px solid var(--accent); }
+.cardrow.curse { border-left: 3px solid var(--bad); }

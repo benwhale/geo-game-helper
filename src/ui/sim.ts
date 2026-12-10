@@ -1,0 +1,1238 @@
+import L from "leaflet";
+import { applyQuestion, CandidateGrid } from "../core/candidates";
+import { isNonBusStation } from "../core/features";
+import { formatDistance, RULESETS } from "../core/game";
+import { haversine, type LatLon } from "../core/geo";
+import { formatDuration, formatTime } from "../core/gtfs";
+import { describeQuestion, MissingFeaturesError, type Question } from "../core/questions";
+import type { WalkOptions } from "../core/router";
+import { fetchWeather, thinPoints, WEATHER_METRICS } from "../core/weather";
+import { botActions, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
+import { POWERUPS, type Category } from "../core/sim/cards";
+import {
+  activeCurses,
+  cardType,
+  gameNow,
+  hiddenSeconds,
+  hideEnd,
+  openQuestion,
+  phase,
+  positionOf,
+  replay,
+  safeUrl,
+  timeBonusMin,
+  type Action,
+  type ActionBody,
+  type PhotoAnswer,
+  type Role,
+  type SimConfig,
+  type SimQuestion,
+  type SimState,
+  type SimZone,
+} from "../core/sim/game";
+import { CATEGORY_LABEL, questionMenu, randomReplacement, type MenuItem } from "../core/sim/menu";
+import { decodeGame, encodeGame, isSavedGame, mergeActions, type SavedGame, type SyncMessage } from "../core/sim/share";
+import { nearbyPhoto } from "../core/sim/photos";
+import { describeTrip, planTrip, type Trip } from "../core/sim/travel";
+import type { CellLayer } from "./cellLayer";
+import { el, field, options } from "./dom";
+import type { AppState } from "./main";
+import { loadJson, saveJson } from "./store";
+
+/** What the simulator needs from the main app. */
+export interface SimHost {
+  state: AppState;
+  map: L.Map;
+  renderer: L.Renderer;
+  cellLayer: CellLayer;
+  render(): void;
+  setStatus(msg: string, error?: boolean): void;
+  pick(prompt: string, cb: (p: LatLon) => void): void;
+  locate(cb: (p: LatLon) => void): void;
+  /** Recalculate reachable zones for the current settings. */
+  calculate(): Promise<void>;
+  walkOpts(): WalkOptions;
+  stationSetKey(): string;
+}
+
+type View = Role | "both";
+
+const SPEEDS = [1, 2, 5, 10, 30, 60];
+/** Per tab, and kept across reloads of that tab. */
+const clientId =
+  sessionStorage.getItem("geo-game-helper:sim-client") ??
+  (() => {
+    const id = Math.random().toString(36).slice(2, 8);
+    sessionStorage.setItem("geo-game-helper:sim-client", id);
+    return id;
+  })();
+let counter = 0;
+
+export function createSim(host: SimHost) {
+  const layer = L.layerGroup().addTo(host.map);
+  const savedGame = loadJson<unknown>("sim");
+  let game: SavedGame | null = isSavedGame(savedGame) ? savedGame : null;
+  let s: SimState | null = null;
+  let grid: CandidateGrid | null = null;
+  let view: View = (sessionStorage.getItem("geo-game-helper:sim-view") as View) || "seeker";
+  let newHider: SimConfig["hider"] = "computer";
+  let askCategory: Category | "" = "";
+  let askTemplate = "";
+  const selected = new Set<number>();
+  let keepSel = new Set<number>();
+  let photoDraft: PhotoAnswer = {};
+  let busy = false;
+  let lastSig = "";
+  let importText = "";
+
+  const app = () => host.state;
+  const zones = () => app().zones;
+
+  // -------------------------------------------------------------- sync
+
+  const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("geo-game-helper-sim") : null;
+  const send = (m: SyncMessage) => channel?.postMessage(m);
+  channel?.addEventListener("message", (e: MessageEvent<SyncMessage>) => {
+    const m = e.data;
+    if (m.type === "hello") {
+      if (game && (m.gameId === "" || m.gameId === game.config.id)) send({ type: "game", game });
+    } else if (m.type === "game") {
+      if (!isSavedGame(m.game)) return;
+      if (!game) adopt(m.game, "Joined the game from another tab.");
+      else if (m.game.config.id === game.config.id) merge(m.game.actions);
+    } else if (m.type === "action" && game && m.gameId === game.config.id) {
+      if (isSavedGame({ config: game.config, actions: [m.action] })) merge([m.action]);
+    } else if (m.type === "heartbeat" && game && m.gameId === game.config.id) {
+      peers.set(m.clientId, Date.now());
+    }
+  });
+
+  // One tab runs the automation (computer hider, zone lock, endgame): the
+  // lowest client id among tabs heard from in the last few seconds.
+  const peers = new Map<string, number>();
+  setInterval(() => {
+    if (game) send({ type: "heartbeat", gameId: game.config.id, clientId });
+  }, 1500);
+  function isAutomationHost(): boolean {
+    const cutoff = Date.now() - 5000;
+    for (const [id, seen] of peers) {
+      if (seen < cutoff) peers.delete(id);
+      else if (id < clientId) return false;
+    }
+    return true;
+  }
+  send({ type: "hello", gameId: game?.config.id ?? "" });
+
+  function merge(actions: Action[]) {
+    if (!game) return;
+    const r = mergeActions(game.actions, actions);
+    if (!r.added) return;
+    game.actions = r.actions;
+    save();
+    rebuild();
+    host.render();
+  }
+
+  function save() {
+    if (game) saveJson("sim", game);
+    else localStorage.removeItem("geo-game-helper:sim");
+  }
+
+  async function adopt(g: SavedGame, msg: string) {
+    game = g;
+    save();
+    const st = app().settings;
+    const c = g.config;
+    Object.assign(st, {
+      size: c.size,
+      ruleset: c.ruleset,
+      date: `${c.date.slice(0, 4)}-${c.date.slice(4, 6)}-${c.date.slice(6, 8)}`,
+      time: formatTime(c.startTime),
+      hidingMin: c.hidingMin,
+      zoneRadiusM: c.zoneRadiusM,
+      origin: c.origin,
+      zoneStations: c.zoneStations,
+    });
+    if (c.hider === "computer") view = "seeker";
+    if (app().feed) await host.calculate();
+    rebuild();
+    host.setStatus(msg);
+    host.render();
+  }
+
+  // -------------------------------------------------------------- state
+
+  function rebuild() {
+    if (!game) {
+      s = null;
+      grid = null;
+      return;
+    }
+    s = replay(game.config, game.actions);
+    if (!grid || grid.zones !== zones()) grid = zones().length ? new CandidateGrid(zones()) : null;
+    if (grid) {
+      grid.reset();
+      for (const q of s.questions) {
+        if (q.status !== "answered" || !q.question) continue;
+        try {
+          applyQuestion(grid, { ...q.question, answer: q.answer } as Question, app().sets);
+        } catch {
+          // Places not loaded in this browser; shown in the question list.
+        }
+      }
+    }
+  }
+
+  const now = () => (s ? gameNow(s, Date.now()) : 0);
+
+  function dispatch(body: ActionBody, by: Action["by"]): string | null {
+    if (!game || !s) return "No game running";
+    const last = game.actions.reduce((m, a) => Math.max(m, a.at), game.config.startTime);
+    const at = body.type === "clock" ? now() : Math.max(now(), last);
+    const a = {
+      ...body,
+      at,
+      by,
+      id: `${String(Math.floor(at)).padStart(6, "0")}-${clientId}-${String(counter++).padStart(5, "0")}`,
+    } as Action;
+    const next = replay(game.config, [...game.actions, a]);
+    const rej = next.rejected.find((r) => r.id === a.id);
+    if (rej) {
+      host.setStatus(rej.reason, true);
+      return rej.reason;
+    }
+    game.actions.push(a);
+    save();
+    send({ type: "action", gameId: game.config.id, action: a });
+    rebuild();
+    host.render();
+    return null;
+  }
+
+  const setClock = (patch: { speed?: number; paused?: boolean; jumpS?: number }) => {
+    if (!s) return;
+    const c = s.clock;
+    const at = now() + (patch.jumpS ?? 0);
+    if (!game) return;
+    const a = {
+      type: "clock",
+      speed: patch.speed ?? c.speed,
+      paused: patch.paused ?? c.paused,
+      anchorReal: Date.now(),
+      at,
+      by: "system",
+      id: `${String(Math.floor(at)).padStart(6, "0")}-${clientId}-${String(counter++).padStart(5, "0")}`,
+    } as Action;
+    game.actions.push(a);
+    save();
+    send({ type: "action", gameId: game.config.id, action: a });
+    rebuild();
+    host.render();
+  };
+
+  // -------------------------------------------------------------- helpers
+
+  function botContext(): BotContext | null {
+    const st = app();
+    if (!st.tt || !zones().length) return null;
+    return { tt: st.tt, sets: st.sets, zones: zones(), difficulty: st.difficulty };
+  }
+
+  /** Nearest station that can hold a zone, anywhere in the timetable. */
+  function nearestStation(p: LatLon): SimZone | null {
+    const feed = app().feed;
+    if (!feed || !game) return null;
+    let best = -1;
+    let bd = Infinity;
+    feed.stations.forEach((st, i) => {
+      if (game!.config.zoneStations === "non-bus" && !isNonBusStation(feed, i)) return;
+      const d = haversine(p, st);
+      if (d < bd) {
+        bd = d;
+        best = i;
+      }
+    });
+    if (best < 0) return null;
+    const st = feed.stations[best];
+    return { station: best, name: st.name, lat: st.lat, lon: st.lon };
+  }
+
+  function travel(who: Role) {
+    host.pick(`Click where the ${who === "hider" ? "hider" : "seekers"} should go`, (to) => {
+      const tt = app().tt;
+      if (!tt || !s || !game) return;
+      const from = positionOf(s, who, now()).pos;
+      host.setStatus("Planning the journey...");
+      const trip = planTrip(tt, from, to, now(), game.config.walk);
+      if (dispatch({ type: "travel", who, trip }, who) !== null) return;
+      const late = who === "hider" && phase(s, now()) === "hiding" && trip.arrive > hideEnd(game.config);
+      host.setStatus(
+        `Arrive ${formatTime(trip.arrive)} (${formatDuration(trip.arrive - trip.depart)}).` +
+          (late ? " That's after the hiding period ends: you'll stop at the nearest station when time is up." : ""),
+        late,
+      );
+    });
+  }
+
+  function markHere(who: Role, pos: LatLon) {
+    dispatch({ type: "place", who, pos }, who);
+  }
+
+  const describeAsked = (q: SimQuestion): string => {
+    if (q.status === "vetoed") return `${q.label}: vetoed`;
+    if (q.status === "randomized") return `${q.label}: randomized`;
+    if (q.status === "travelling") return `${q.label}: seekers are travelling`;
+    if (q.status === "pending") return `${q.label}: waiting for the answer`;
+    if (q.category === "photo") return `${q.label}: photo sent`;
+    if (!q.question) return q.label;
+    const text = describeQuestion({ ...q.question, answer: q.answer } as Question, app().sets, formatDistance);
+    const v = q.hiderValue !== undefined ? ` (hider ${q.hiderValue})` : "";
+    return `${text}${v}`;
+  };
+
+  // -------------------------------------------------------------- automation
+
+  /** Runs every half second: the clock, the computer hider and automatic rule triggers. */
+  function tick() {
+    if (!s || !game || app().tab !== "play") return;
+    const t = now();
+    const clock = document.getElementById("sim-clock");
+    if (clock) clock.textContent = clockText(t);
+    drawLayer();
+
+    if (s.foundAt !== undefined || !isAutomationHost()) return;
+    const ctx = botContext();
+    // The computer hider.
+    if (game.config.hider === "computer" && ctx && !busy) {
+      for (const a of botActions(s, ctx, t)) if (dispatch(a, "hider")) break;
+      const q = openQuestion(s);
+      if (q?.status === "pending" && t >= q.askedAt + BOT_ANSWER_DELAY_S) {
+        if (q.question?.type === "weather") {
+          busy = true;
+          answerWeather(q).finally(() => (busy = false));
+        } else if (q.category === "photo") {
+          busy = true;
+          answerPhotoForComputer(q).finally(() => (busy = false));
+        }
+      }
+    }
+    // Lock a human hider's zone when the hiding period ends.
+    if (!s.hider.zone && !s.hider.moving && t >= hideEnd(game.config) && game.config.hider === "human") {
+      const z = nearestStation(positionOf(s, "hider", hideEnd(game.config)).pos);
+      if (z) dispatch({ type: "lockZone", zone: z }, "system");
+    }
+    const ph = phase(s, t);
+    const seeker = positionOf(s, "seeker", t);
+    if (ph === "seeking" && s.hider.zone && !seeker.riding && haversine(seeker.pos, s.hider.zone) <= game.config.zoneRadiusM)
+      dispatch({ type: "endgame" }, "system");
+    if ((ph === "endgame" || ph === "seeking") && !seeker.riding) {
+      const hider = positionOf(s, "hider", t).pos;
+      if (haversine(seeker.pos, hider) <= game.config.foundRadiusM) dispatch({ type: "search", pos: seeker.pos }, "seeker");
+    }
+    // Re-render the panel when something visible changes on its own.
+    const q = openQuestion(s);
+    const sig = [ph, q?.id, q?.status, q?.deadline !== undefined && t > q.deadline, s.seeker.trip && t >= s.seeker.trip.arrive, s.hider.trip && t >= s.hider.trip.arrive].join("|");
+    if (sig !== lastSig) {
+      lastSig = sig;
+      host.render();
+    }
+  }
+  setInterval(tick, 500);
+
+  async function answerWeather(q: SimQuestion) {
+    if (!s || q.question?.type !== "weather") return;
+    const metric = WEATHER_METRICS.find((m) => m.key === (q.question as { metric: string }).metric)!;
+    const pos = positionOf(s, "hider", now()).pos;
+    try {
+      const [v] = await fetchWeather([pos], metric);
+      if (!Number.isFinite(v)) throw new Error("no reading");
+      const seekerValue = (q.question as { seekerValue: number }).seekerValue;
+      dispatch({ type: "answer", qid: q.id, answer: v > seekerValue ? "higher" : "lower", hiderValue: v }, "hider");
+    } catch (e) {
+      host.setStatus(`Weather lookup for the hider failed: ${(e as Error).message}`, true);
+    }
+  }
+
+  async function answerPhotoForComputer(q: SimQuestion) {
+    if (!s || !game) return;
+    const pos = positionOf(s, "hider", now()).pos;
+    let photo: PhotoAnswer;
+    try {
+      const p = await nearbyPhoto(pos, game.config.zoneRadiusM);
+      photo = p
+        ? {
+            image: p.image,
+            note: "The computer can't take photos: this is the nearest geotagged photo on Wikimedia Commons to where it's hiding.",
+            credit: { title: p.title, url: p.page },
+          }
+        : { note: "The computer can't take photos, and there are no geotagged photos near it on Wikimedia Commons." };
+    } catch (e) {
+      photo = { note: `The computer couldn't fetch a nearby photo (${(e as Error).message}).` };
+    }
+    dispatch({ type: "answer", qid: q.id, answer: null, photo }, "hider");
+  }
+
+  // -------------------------------------------------------------- start
+
+  async function startGame() {
+    const st = app();
+    const set = st.settings;
+    if (!st.feed) return host.setStatus("Load a timetable first (Game setup above)", true);
+    if (!set.origin) return host.setStatus("Set the hider's start point first (Game setup above)", true);
+    await host.calculate();
+    if (!zones().length) return;
+    const [h, m] = set.time.split(":").map(Number);
+    const config: SimConfig = {
+      id: `${Date.now().toString(36)}${clientId}`,
+      seed: Math.floor(Math.random() * 2 ** 31),
+      size: set.size,
+      ruleset: set.ruleset,
+      date: set.date.replace(/-/g, ""),
+      startTime: h * 3600 + m * 60,
+      hidingMin: set.hidingMin,
+      zoneRadiusM: set.zoneRadiusM,
+      origin: set.origin,
+      zoneStations: set.zoneStations,
+      hider: newHider,
+      foundRadiusM: 30,
+      walk: host.walkOpts(),
+    };
+    game = { config, actions: [] };
+    view = newHider === "computer" ? "seeker" : view;
+    grid = null;
+    askCategory = "";
+    save();
+    rebuild();
+    send({ type: "game", game });
+    host.setStatus("Game ready. Press play to start the clock.");
+    host.render();
+  }
+
+  // -------------------------------------------------------------- panel
+
+  function clockText(t: number): string {
+    if (!s || !game) return "";
+    const ph = phase(s, t);
+    const end = hideEnd(game.config);
+    const what =
+      ph === "hiding"
+        ? `hiding, ${formatDuration(Math.max(0, end - t))} left`
+        : ph === "found"
+          ? `found after ${formatDuration(hiddenSeconds(s, t))}`
+          : ph === "moving"
+            ? "hider is moving, seekers wait"
+            : `${ph === "endgame" ? "endgame" : "seeking"}, hider hidden ${formatDuration(hiddenSeconds(s, t))}`;
+    const clockSecs = Math.floor(t) % 60;
+    return `${formatTime(t)}:${String(clockSecs).padStart(2, "0")} · ${what}${s.clock.paused ? " · paused" : s.clock.speed > 1 ? ` · ${s.clock.speed}x` : ""}`;
+  }
+
+  function setupCard(): HTMLElement {
+    const st = app();
+    return el(
+      "div",
+      {},
+      el(
+        "div",
+        { class: "muted" },
+        "Play a whole round on the real timetable with a game clock. Uses the timetable, start point, time and rules from Game setup above, and any places you have loaded.",
+      ),
+      field(
+        "Hider",
+        el(
+          "select",
+          { onchange: (e: Event) => (newHider = (e.target as HTMLSelectElement).value as SimConfig["hider"]) },
+          options(
+            [
+              { value: "computer", label: "Computer (you seek)" },
+              { value: "human", label: "A person (play with a friend, or both sides yourself)" },
+            ],
+            newHider,
+          ),
+        ),
+      ),
+      el(
+        "button",
+        { class: "primary", onclick: startGame, disabled: !st.feed || !st.settings.origin },
+        "Start a new game",
+      ),
+      !st.feed || !st.settings.origin
+        ? el("div", { class: "muted" }, "Load a timetable and set a start point in Game setup first.")
+        : null,
+      el("h2", {}, "Join a game"),
+      el(
+        "div",
+        { class: "muted" },
+        "A game started in another tab or window of this browser joins automatically. From another device, paste its game code:",
+      ),
+      el("textarea", {
+        rows: 3,
+        style: "width:100%",
+        placeholder: "HS1:...",
+        oninput: (e: Event) => (importText = (e.target as HTMLTextAreaElement).value),
+      }),
+      el(
+        "button",
+        {
+          onclick: () => {
+            try {
+              adopt(decodeGame(importText), "Game loaded from code.");
+            } catch (e) {
+              host.setStatus((e as Error).message, true);
+            }
+          },
+        },
+        "Load game code",
+      ),
+    );
+  }
+
+  function clockBar(): HTMLElement {
+    const c = s!.clock;
+    return el(
+      "div",
+      { class: "card sim-clock" },
+      el("strong", { id: "sim-clock" }, clockText(now())),
+      el(
+        "div",
+        { class: "row", style: "margin-top:6px" },
+        el("button", { class: c.paused ? "primary" : "", onclick: () => setClock({ paused: !c.paused }) }, c.paused ? "▶ Play" : "⏸ Pause"),
+        el(
+          "select",
+          { title: "Clock speed", onchange: (e: Event) => setClock({ speed: Number((e.target as HTMLSelectElement).value) }) },
+          options(
+            SPEEDS.map((x) => ({ value: String(x), label: `${x}x speed` })),
+            String(c.speed),
+          ),
+        ),
+        el("button", { title: "Skip ahead 5 minutes", onclick: () => setClock({ jumpS: 300 }) }, "+5 min"),
+      ),
+    );
+  }
+
+  function viewPicker(): HTMLElement | null {
+    if (!game) return null;
+    const human = game.config.hider === "human";
+    const opts: { value: View; label: string }[] = human
+      ? [
+          { value: "seeker", label: "Seekers" },
+          { value: "hider", label: "Hider" },
+          { value: "both", label: "Both (show everything)" },
+        ]
+      : [{ value: "seeker", label: "Seekers (against the computer)" }];
+    if (!human && s?.foundAt !== undefined) opts.push({ value: "both", label: "Show the hider's side" });
+    return field(
+      "Playing as",
+      el(
+        "select",
+        {
+          onchange: (e: Event) => {
+            view = (e.target as HTMLSelectElement).value as View;
+            sessionStorage.setItem("geo-game-helper:sim-view", view);
+            host.render();
+          },
+        },
+        options(opts, view),
+      ),
+    );
+  }
+
+  function travellerCard(who: Role): HTMLElement {
+    const t = now();
+    const tr = who === "hider" ? s!.hider : s!.seeker;
+    const p = positionOf(s!, who, t);
+    const ph = phase(s!, t);
+    const canMove =
+      who === "seeker"
+        ? t >= hideEnd(game!.config) && ph !== "moving" && ph !== "found"
+        : ph === "hiding" || ph === "moving";
+    const canPlace = who === "seeker" ? canMove : ph === "hiding" || ph === "moving" || ph === "seeking";
+    const trip = tr.trip && t < tr.trip.arrive ? tr.trip : null;
+    return el(
+      "div",
+      { class: "card" },
+      el(
+        "div",
+        {},
+        el("strong", {}, who === "hider" ? "Hider" : "Seekers"),
+        p.riding ? ` · on ${p.line}` : trip ? " · on the way" : "",
+      ),
+      trip ? el("ol", { class: "legs" }, describeTrip(trip, formatTime).map((x) => el("li", {}, x))) : null,
+      el(
+        "div",
+        { class: "row", style: "margin-top:4px" },
+        el("button", { disabled: !canMove, onclick: () => travel(who) }, "Travel to..."),
+        el(
+          "button",
+          {
+            disabled: !canPlace,
+            title: "Set your position by clicking the map",
+            onclick: () => host.pick("Click where you are", (pos) => markHere(who, pos)),
+          },
+          "I'm here (map)",
+        ),
+        el("button", { disabled: !canPlace, title: "Use this device's location", onclick: () => host.locate((pos) => markHere(who, pos)) }, "GPS"),
+      ),
+      trip && !p.riding
+        ? el("button", { style: "margin-top:4px", onclick: () => markHere(who, p.pos) }, "Stop here")
+        : null,
+      who === "seeker" && !canMove && ph === "hiding"
+        ? el("div", { class: "muted" }, `Seekers leave at ${formatTime(hideEnd(game!.config))}.`)
+        : null,
+      who === "hider" && ph === "seeking"
+        ? el("div", { class: "muted" }, "You can move around inside your zone with \"I'm here\" until the endgame.")
+        : null,
+    );
+  }
+
+  function questionCard(q: SimQuestion): HTMLElement {
+    const t = now();
+    const late = q.deadline !== undefined && t > q.deadline;
+    const pa = q.photoAnswer;
+    return el(
+      "li",
+      {},
+      el(
+        "div",
+        {},
+        describeAsked(q),
+        q.status === "pending" && q.deadline !== undefined
+          ? el("div", { class: late ? "status error" : "meta" }, late ? "Answer is overdue" : `Answer due by ${formatTime(q.deadline)}`)
+          : null,
+        pa ? photoView(pa) : null,
+      ),
+    );
+  }
+
+  function photoView(pa: PhotoAnswer): HTMLElement {
+    return el(
+      "div",
+      { class: "photo" },
+      safeUrl(pa.image, true) ? el("img", { src: safeUrl(pa.image, true), alt: "Hider's photo", referrerpolicy: "no-referrer" }) : null,
+      pa.note ? el("div", { class: "muted" }, pa.note) : null,
+      pa.credit && safeUrl(pa.credit.url)
+        ? el("a", { class: "muted", href: safeUrl(pa.credit.url), target: "_blank", rel: "noopener noreferrer" }, `Photo: ${pa.credit.title} (Wikimedia Commons)`)
+        : null,
+    );
+  }
+
+  const streetViewLink = (p: LatLon & { heading?: number }) =>
+    `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${p.lat.toFixed(6)},${p.lon.toFixed(6)}${p.heading !== undefined ? `&heading=${p.heading}` : ""}`;
+
+  function askForm(): HTMLElement {
+    const t = now();
+    const ph = phase(s!, t);
+    const open = openQuestion(s!);
+    const seeker = positionOf(s!, "seeker", t);
+    const menu = questionMenu(game!.config.size, game!.config.ruleset, app().sets, host.stationSetKey());
+    const available = menu.filter((m) => !s!.asked.includes(m.template));
+    const cats = [...new Set(available.map((m) => m.category))];
+    if (askCategory && !cats.includes(askCategory)) askCategory = "";
+    const items = available.filter((m) => m.category === askCategory);
+    if (!items.some((m) => m.template === askTemplate)) askTemplate = items[0]?.template ?? "";
+    const item = items.find((m) => m.template === askTemplate);
+    const blocked =
+      ph === "hiding"
+        ? "Questions open when the hiding period ends."
+        : ph === "moving"
+          ? "The hider is moving: wait."
+          : ph === "found"
+            ? "The round is over."
+            : open
+              ? "Wait for the last question to be answered."
+              : null;
+    const needsLine = item?.category === "transit-line" && seeker.route === undefined;
+
+    // Thermometer in progress.
+    if (open?.status === "travelling" && open.question?.type === "thermometer") {
+      const d = haversine(open.question.from, seeker.pos);
+      const need = menu.find((m) => m.template === open.template)?.distanceM ?? 0;
+      return el(
+        "div",
+        { class: "card" },
+        el("strong", {}, open.label),
+        el("div", { class: "muted" }, `Travelled ${formatDistance(d)} of ${formatDistance(need)} so far. Travel on, then finish here.`),
+        el(
+          "button",
+          {
+            class: "primary",
+            disabled: d < need * 0.98,
+            onclick: () => dispatch({ type: "thermometerEnd", qid: open.id, to: seeker.pos }, "seeker"),
+          },
+          "Finish thermometer here",
+        ),
+      );
+    }
+
+    return el(
+      "div",
+      { class: "card" },
+      blocked ? el("div", { class: "muted" }, blocked) : null,
+      field(
+        "Category",
+        el(
+          "select",
+          { onchange: (e: Event) => ((askCategory = (e.target as HTMLSelectElement).value as Category), host.render()) },
+          options([{ value: "", label: "Choose..." }, ...cats.map((c) => ({ value: c, label: CATEGORY_LABEL[c] }))], askCategory),
+        ),
+      ),
+      askCategory
+        ? field(
+            "Question",
+            el(
+              "select",
+              { onchange: (e: Event) => ((askTemplate = (e.target as HTMLSelectElement).value), host.render()) },
+              options(
+                items.map((m) => ({ value: m.template, label: m.label })),
+                askTemplate,
+              ),
+            ),
+          )
+        : null,
+      needsLine ? el("div", { class: "muted" }, "Only while you are riding a line.") : null,
+      el(
+        "button",
+        { class: "primary", disabled: !!blocked || !item || needsLine || busy, onclick: () => item && ask(item) },
+        busy ? "Fetching weather..." : "Ask",
+      ),
+      el(
+        "div",
+        { class: "muted" },
+        `Not modelled (these can't shrink the map): ${RULESETS[game!.config.ruleset].notSupported.filter((x) => x !== "photo").join(", ")}.`,
+      ),
+    );
+  }
+
+  async function ask(item: MenuItem) {
+    if (!s || !game) return;
+    const t = now();
+    const p = positionOf(s, "seeker", t);
+    const route = p.route;
+    const r = route !== undefined ? app().feed?.routes[route] : undefined;
+    const q = item.make(p.pos, {
+      id: `q${Date.now().toString(36)}${clientId}`,
+      route,
+      routeName: r ? r.shortName || r.longName || r.id : "",
+    });
+    if (q.question?.type === "weather") {
+      const metric = WEATHER_METRICS.find((m) => m.key === (q.question as { metric: string }).metric)!;
+      const alive = grid?.zoneAliveFraction();
+      const pts = thinPoints(
+        zones().filter((_, i) => !alive || alive[i] > 0),
+        game.config.size === "large" ? 8000 : 2000,
+      );
+      busy = true;
+      host.render();
+      try {
+        const values = await fetchWeather([p.pos, ...pts], metric);
+        if (!Number.isFinite(values[0])) throw new Error("No reading for your location");
+        q.question = {
+          ...q.question,
+          seekerValue: values[0],
+          samples: pts.map((x, i) => ({ lat: x.lat, lon: x.lon, v: values[i + 1] })),
+        };
+      } catch (e) {
+        busy = false;
+        host.setStatus(`Weather lookup failed: ${(e as Error).message}`, true);
+        return host.render();
+      }
+      busy = false;
+    }
+    if (dispatch({ type: "ask", q }, "seeker") === null) askCategory = "";
+    host.render();
+  }
+
+  function cursesCard(forSeeker: boolean): HTMLElement | null {
+    const list = activeCurses(s!);
+    if (!list.length) return null;
+    return el(
+      "div",
+      { class: "card banner" },
+      el("strong", {}, "Active curses"),
+      el(
+        "ul",
+        { class: "legs" },
+        list.map((c) =>
+          el(
+            "li",
+            {},
+            `${cardType(c.card).name} (cast ${formatTime(c.castAt)}): ${cardType(c.card).text} `,
+            forSeeker ? el("button", { class: "link", onclick: () => dispatch({ type: "clearCurse", card: c.card }, "seeker") }, "Cleared") : null,
+          ),
+        ),
+      ),
+    );
+  }
+
+  function seekerPanel(): HTMLElement {
+    const t = now();
+    const frac = grid?.zoneAliveFraction();
+    const left = frac ? [...frac].filter((f) => f > 0).length : 0;
+    const ph = phase(s!, t);
+    return el(
+      "div",
+      {},
+      travellerCard("seeker"),
+      grid
+        ? el(
+            "div",
+            { class: "muted" },
+            `${left} of ${zones().length} hiding zones still possible, about ${grid.aliveAreaKm2().toFixed(1)} km².`,
+          )
+        : null,
+      cursesCard(true),
+      el("h2", {}, "Ask a question"),
+      askForm(),
+      ph === "endgame"
+        ? el(
+            "div",
+            { class: "card" },
+            el("strong", {}, "Endgame"),
+            el(
+              "div",
+              { class: "muted" },
+              `The hider is somewhere in this zone and can't move. Walk around with "Travel to..." or mark spots: you find them when you get within ${game!.config.foundRadiusM} m.`,
+            ),
+            el(
+              "button",
+              { onclick: () => host.pick("Click a spot to search", (pos) => dispatch({ type: "search", pos }, "seeker")) },
+              "Search a spot",
+            ),
+          )
+        : null,
+    );
+  }
+
+  function hiderAnswerCard(q: SimQuestion): HTMLElement {
+    const t = now();
+    const hand = s!.hider.hand;
+    const veto = hand.find((c) => cardType(c).key === POWERUPS.veto);
+    const rand = hand.find((c) => cardType(c).key === POWERUPS.randomize);
+    const parts: (HTMLElement | null)[] = [el("strong", {}, `Question: ${q.label}`)];
+    if (q.deadline !== undefined)
+      parts.push(el("div", { class: t > q.deadline ? "status error" : "muted" }, `Answer by ${formatTime(q.deadline)}`));
+    if (q.category === "photo") {
+      const pos = positionOf(s!, "hider", t).pos;
+      parts.push(
+        el(
+          "div",
+          { class: "muted" },
+          "Take the photo, or pick a view in Street View near your spot and save a screenshot. Then attach it here.",
+        ),
+        el("a", { href: streetViewLink(pos), target: "_blank" }, "Open Street View at my spot"),
+        el("input", {
+          type: "file",
+          accept: "image/*",
+          onchange: async (e: Event) => {
+            const f = (e.target as HTMLInputElement).files?.[0];
+            if (f) photoDraft.image = await shrinkImage(f);
+            host.render();
+          },
+        }),
+        el("input", {
+          type: "url",
+          placeholder: "or paste an image link",
+          value: photoDraft.image?.startsWith("http") ? photoDraft.image : "",
+          onchange: (e: Event) => ((photoDraft.image = (e.target as HTMLInputElement).value || undefined), host.render()),
+        }),
+        el("input", {
+          type: "text",
+          placeholder: "Note (optional)",
+          value: photoDraft.note ?? "",
+          onchange: (e: Event) => (photoDraft.note = (e.target as HTMLInputElement).value || undefined),
+        }),
+        safeUrl(photoDraft.image, true) ? el("div", { class: "photo" }, el("img", { src: safeUrl(photoDraft.image, true), alt: "Preview" })) : null,
+        el(
+          "button",
+          {
+            class: "primary",
+            disabled: !safeUrl(photoDraft.image, true),
+            onclick: () => {
+              if (dispatch({ type: "answer", qid: q.id, answer: null, photo: { ...photoDraft } }, "hider") === null) photoDraft = {};
+            },
+          },
+          "Send photo",
+        ),
+      );
+    } else if (q.question?.type === "weather") {
+      parts.push(
+        el("button", { class: "primary", disabled: busy, onclick: () => ((busy = true), answerWeather(q).finally(() => ((busy = false), host.render()))) }, "Check my weather and answer"),
+      );
+    } else if (q.question) {
+      let answer: string | null | undefined;
+      let err = "";
+      try {
+        answer = computeAnswer(s!, q.question, t, app().sets);
+      } catch (e) {
+        err = e instanceof MissingFeaturesError ? `Load ${e.subject} places first (Game setup, step 3)` : (e as Error).message;
+      }
+      const shown =
+        answer === undefined
+          ? ""
+          : describeQuestion({ ...q.question, answer } as Question, app().sets, formatDistance).split(": ").slice(1).join(": ");
+      parts.push(
+        err ? el("div", { class: "status error" }, err) : el("div", { style: "font-weight:600;margin:4px 0" }, `Your true answer: ${shown}`),
+        el(
+          "button",
+          { class: "primary", disabled: answer === undefined, onclick: () => dispatch({ type: "answer", qid: q.id, answer: answer ?? null }, "hider") },
+          "Send answer",
+        ),
+      );
+    }
+    const menu = questionMenu(game!.config.size, game!.config.ruleset, app().sets, host.stationSetKey());
+    parts.push(
+      el(
+        "div",
+        { class: "row", style: "margin-top:6px" },
+        el("button", { disabled: veto === undefined, onclick: () => dispatch({ type: "veto", qid: q.id, card: veto! }, "hider") }, "Veto"),
+        el(
+          "button",
+          {
+            disabled: rand === undefined,
+            onclick: () => {
+              const m = randomReplacement(menu, s!.asked, q, Math.random);
+              if (!m) return host.setStatus("No other question in that category to swap to", true);
+              const from =
+                q.question && "seeker" in q.question
+                  ? q.question.seeker
+                  : q.question?.type === "thermometer"
+                    ? q.question.from
+                    : positionOf(s!, "seeker", q.askedAt).pos;
+              const replacement = m.make(from, { id: `q${Date.now().toString(36)}${clientId}` });
+              dispatch({ type: "randomize", qid: q.id, card: rand!, replacement }, "hider");
+            },
+          },
+          "Randomize",
+        ),
+      ),
+    );
+    return el("div", { class: "card banner" }, ...parts.filter((x): x is HTMLElement => x !== null));
+  }
+
+  function handCard(): HTMLElement {
+    const hand = s!.hider.hand;
+    const d = s!.hider.pendingDraws[0];
+    const over = hand.length - s!.hider.maxHand;
+    for (const c of [...selected]) if (!hand.includes(c)) selected.delete(c);
+    const cardLi = (id: number, check: Set<number>, actions: HTMLElement[]) => {
+      const c = cardType(id);
+      return el(
+        "li",
+        { class: `cardrow ${c.kind}` },
+        el("input", {
+          type: "checkbox",
+          checked: check.has(id),
+          onchange: (e: Event) => ((e.target as HTMLInputElement).checked ? check.add(id) : check.delete(id)),
+        }),
+        el(
+          "div",
+          { style: "flex:1" },
+          el("div", {}, c.kind === "time" ? `Time bonus +${c.minutes![game!.config.size]} min` : c.name),
+          el("div", { class: "meta" }, c.text),
+        ),
+        ...actions,
+      );
+    };
+    return el(
+      "div",
+      {},
+      d
+        ? el(
+            "div",
+            { class: "card banner" },
+            el("strong", {}, `You drew ${d.cards.length}: keep ${d.keep}`),
+            el("ul", { class: "list" }, d.cards.map((id) => cardLi(id, keepSel, []))),
+            el(
+              "button",
+              {
+                class: "primary",
+                onclick: () => {
+                  if (dispatch({ type: "keep", cards: [...keepSel].filter((c) => d.cards.includes(c)) }, "hider") === null) keepSel = new Set();
+                },
+              },
+              "Keep ticked cards",
+            ),
+          )
+        : null,
+      el("h2", {}, `Your hand (${hand.length} of ${s!.hider.maxHand})`),
+      over > 0 ? el("div", { class: "status error" }, `Over the limit: play or discard ${over}.`) : null,
+      el("div", { class: "muted" }, `Time bonus if found now: +${timeBonusMin(s!)} min. Tick other cards to choose what a Discard or Duplicate uses.`),
+      hand.length
+        ? el(
+            "ul",
+            { class: "list" },
+            hand.map((id) => {
+              const c = cardType(id);
+              const playable = c.kind === "curse" || (c.kind === "powerup" && c.key !== POWERUPS.veto && c.key !== POWERUPS.randomize);
+              return cardLi(id, selected, [
+                playable
+                  ? el(
+                      "button",
+                      {
+                        onclick: () => {
+                          const others = [...selected].filter((x) => x !== id);
+                          const body: ActionBody =
+                            c.key === POWERUPS.duplicate
+                              ? { type: "play", card: id, as: others[0] }
+                              : { type: "play", card: id, discard: others };
+                          if (dispatch(body, "hider") === null) selected.clear();
+                        },
+                      },
+                      c.kind === "curse" ? "Cast" : "Play",
+                    )
+                  : el("span"),
+                el("button", { class: "link", title: "Discard", onclick: () => dispatch({ type: "discard", cards: [id] }, "hider") }, "✕"),
+              ]);
+            }),
+          )
+        : el("div", { class: "muted" }, "No cards yet. You draw after answering questions."),
+    );
+  }
+
+  function hiderPanel(): HTMLElement {
+    const t = now();
+    const ph = phase(s!, t);
+    const q = openQuestion(s!);
+    const z = s!.hider.zone;
+    return el(
+      "div",
+      {},
+      z
+        ? el("div", { class: "card" }, el("strong", {}, `Your zone: ${z.name}`), el("div", { class: "muted" }, `${Math.round(game!.config.zoneRadiusM)} m around the station.`))
+        : ph === "hiding"
+          ? el(
+              "div",
+              { class: "muted" },
+              `Get to a station by ${formatTime(hideEnd(game!.config))}. Your zone will be the nearest station to where you are then. The "I'm hiding" tab shows where you can reach.`,
+            )
+          : null,
+      travellerCard("hider"),
+      ph === "moving"
+        ? el(
+            "div",
+            { class: "card banner" },
+            el("strong", {}, "Moving"),
+            el("div", { class: "muted" }, "Travel to a new station. Your timer is paused and the seekers wait until you settle."),
+            el(
+              "button",
+              {
+                class: "primary",
+                onclick: () => {
+                  const st = nearestStation(positionOf(s!, "hider", t).pos);
+                  if (st) dispatch({ type: "moveDone", zone: st }, "hider");
+                },
+              },
+              "Settle at the nearest station",
+            ),
+          )
+        : null,
+      q?.status === "pending" ? hiderAnswerCard(q) : q?.status === "travelling" ? el("div", { class: "muted" }, `Seekers are doing a ${q.label}.`) : null,
+      cursesCard(false),
+      handCard(),
+    );
+  }
+
+  function resultCard(): HTMLElement | null {
+    if (s?.foundAt === undefined) return null;
+    const hidden = hiddenSeconds(s, s.foundAt);
+    const bonus = timeBonusMin(s);
+    return el(
+      "div",
+      { class: "card banner" },
+      el("strong", {}, `Found at ${formatTime(s.foundAt)}`),
+      el(
+        "div",
+        {},
+        `Hidden for ${formatDuration(hidden)}, plus ${bonus} min of time bonuses: ${formatDuration(hidden + bonus * 60)} in total.`,
+      ),
+      s.hider.zone ? el("div", { class: "muted" }, `The zone was ${s.hider.zone.name}.`) : null,
+    );
+  }
+
+  function logCard(): HTMLElement {
+    const showHider = view !== "seeker" || s!.foundAt !== undefined;
+    const entries = s!.log.filter((e) => e.visible === "all" || showHider).slice(-40).reverse();
+    return el(
+      "details",
+      {},
+      el("summary", { class: "muted" }, "Game log"),
+      el("ul", { class: "legs" }, entries.map((e) => el("li", {}, `${formatTime(e.at)} ${e.text}`))),
+    );
+  }
+
+  function shareCard(): HTMLElement {
+    return el(
+      "details",
+      {},
+      el("summary", { class: "muted" }, "Play with someone else"),
+      el(
+        "div",
+        { class: "muted" },
+        "Open this page in another tab or window and it joins this game live; one of you picks Hider and the other Seekers. To move the game to another device, copy the game code and load it there (it's a snapshot, not live). Each browser needs the same timetable loaded, and places if you use matching or measuring.",
+      ),
+      el(
+        "button",
+        {
+          onclick: async () => {
+            const code = encodeGame(game!);
+            try {
+              await navigator.clipboard.writeText(code);
+              host.setStatus(`Game code copied (${Math.round(code.length / 1024)} KB).`);
+            } catch {
+              host.setStatus("Could not copy: your browser blocked the clipboard.", true);
+            }
+          },
+        },
+        "Copy game code",
+      ),
+    );
+  }
+
+  function section(): HTMLElement {
+    if (!game) return setupCard();
+    if (!s) rebuild();
+    const q = openQuestion(s!);
+    const seekerSide = view === "seeker" || view === "both";
+    const hiderSide = view === "hider" || view === "both";
+    const misses = !zones().length
+      ? el("div", { class: "status error" }, "This browser has no hiding zones for the game yet: load the same timetable, then press Calculate in Game setup.")
+      : null;
+    return el(
+      "div",
+      {},
+      clockBar(),
+      misses,
+      viewPicker(),
+      resultCard(),
+      seekerSide ? seekerPanel() : null,
+      hiderSide && game.config.hider === "human" ? el("h2", {}, "Hider") : null,
+      hiderSide && game.config.hider === "human" ? hiderPanel() : null,
+      el("h2", {}, `Questions (${s!.questions.length})`),
+      s!.questions.length
+        ? el("ul", { class: "list qlog" }, [...s!.questions].reverse().map((x) => questionCard(x)))
+        : el("div", { class: "muted" }, "None yet."),
+      q?.status === "pending" && seekerSide && game.config.hider === "computer"
+        ? el("div", { class: "muted" }, `The computer answers about ${BOT_ANSWER_DELAY_S / 60} game minutes after you ask.`)
+        : null,
+      logCard(),
+      shareCard(),
+      el(
+        "button",
+        {
+          style: "margin-top:10px",
+          onclick: () => {
+            if (!confirmEnd()) return;
+            game = null;
+            s = null;
+            save();
+            host.render();
+          },
+        },
+        "End this game",
+      ),
+    );
+  }
+
+  let endArmed = 0;
+  function confirmEnd(): boolean {
+    // Two clicks within 3 s, instead of a blocking confirm() dialog.
+    if (Date.now() - endArmed < 3000) return true;
+    endArmed = Date.now();
+    host.setStatus("Click End this game again to confirm.");
+    return false;
+  }
+
+  // -------------------------------------------------------------- map
+
+  function drawLayer() {
+    layer.clearLayers();
+    if (!s || !game || app().tab !== "play") return;
+    const t = now();
+    const r = host.renderer;
+    const showHider = view !== "seeker" || s.foundAt !== undefined;
+    const tripLine = (trip: Trip | null, color: string) => {
+      if (!trip || t >= trip.arrive) return;
+      for (const leg of trip.legs)
+        L.polyline(
+          leg.path.map((p) => [p.lat, p.lon] as [number, number]),
+          { color, weight: leg.mode === "ride" ? 4 : 2, dashArray: leg.mode === "walk" ? "4 4" : undefined, opacity: 0.8, renderer: r },
+        ).addTo(layer);
+    };
+    for (const q of s.questions) {
+      const qq = q.question;
+      if (!qq || q.status !== "answered") continue;
+      if (qq.type === "radar" || qq.type === "tentacles")
+        L.circle([qq.seeker.lat, qq.seeker.lon], { radius: qq.radiusM, color: "#c0262d", weight: 1.5, dashArray: "6 4", fill: false, renderer: r })
+          .bindTooltip(describeAsked(q))
+          .addTo(layer);
+      if (qq.type === "thermometer")
+        L.polyline(
+          [
+            [qq.from.lat, qq.from.lon],
+            [qq.to.lat, qq.to.lon],
+          ],
+          { color: "#c0262d", weight: 2, renderer: r },
+        )
+          .bindTooltip(describeAsked(q))
+          .addTo(layer);
+    }
+    for (const x of s.searches)
+      L.circleMarker([x.pos.lat, x.pos.lon], { radius: 4, color: "#555", fillColor: "#fff", fillOpacity: 1, renderer: r })
+        .bindTooltip(`Searched ${formatTime(x.at)}`)
+        .addTo(layer);
+    tripLine(s.seeker.trip, "#0b6bcb");
+    const sp = positionOf(s, "seeker", t).pos;
+    L.circleMarker([sp.lat, sp.lon], { radius: 8, color: "#fff", weight: 2, fillColor: "#0b6bcb", fillOpacity: 1, renderer: r })
+      .bindTooltip("Seekers")
+      .addTo(layer);
+    if (showHider) {
+      if (s.hider.zone)
+        L.circle([s.hider.zone.lat, s.hider.zone.lon], { radius: game.config.zoneRadiusM, color: "#c0262d", weight: 2, fillOpacity: 0.08, renderer: r }).addTo(layer);
+      tripLine(s.hider.trip, "#c0262d");
+      const hp = positionOf(s, "hider", t).pos;
+      L.circleMarker([hp.lat, hp.lon], { radius: 8, color: "#fff", weight: 2, fillColor: "#c0262d", fillOpacity: 1, renderer: r })
+        .bindTooltip("Hider")
+        .addTo(layer);
+    }
+  }
+
+  /** Called by the main map draw when the Play tab is showing. */
+  function draw() {
+    if (app().tab !== "play") {
+      layer.clearLayers();
+      return;
+    }
+    host.cellLayer.setGrid(game && (view !== "hider" || s?.foundAt !== undefined) ? grid : null);
+    drawLayer();
+  }
+
+  /** Zones were recalculated (new timetable or settings). */
+  function zonesChanged() {
+    grid = null;
+    rebuild();
+  }
+
+  rebuild();
+  return { section, draw, zonesChanged, hasGame: () => !!game };
+}
+
+/** Downscale a photo so game codes and saved games stay small. */
+async function shrinkImage(file: File, maxPx = 800): Promise<string> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    await new Promise((res, rej) => {
+      img.onload = res;
+      img.onerror = rej;
+      img.src = url;
+    });
+    const k = Math.min(1, maxPx / Math.max(img.width, img.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.width * k);
+    c.height = Math.round(img.height * k);
+    c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL("image/jpeg", 0.7);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
