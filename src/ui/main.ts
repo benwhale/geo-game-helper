@@ -151,7 +151,7 @@ const nextFrame = () => new Promise((r) => setTimeout(r, 20));
 /** Phone layout: the panel is a bottom sheet over a full-screen map. */
 const narrow = window.matchMedia("(max-width: 760px)");
 const map = L.map("map", { preferCanvas: true, attributionControl: false, zoomSnap: 0.5 }).setView([48.5, 7], 5);
-L.control.attribution({ position: narrow.matches ? "topright" : "bottomright" }).addTo(map);
+const attribution = L.control.attribution({ position: narrow.matches ? "topright" : "bottomright" }).addTo(map);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19,
   className: "basemap",
@@ -507,6 +507,32 @@ async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
   }
 }
 
+const OGL = '<a href="https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/">OGL</a>';
+let timetableCredit = "";
+
+/**
+ * Credit the timetables the server fetched, on the map as their licences
+ * ask: BODS and NaPTAN under the OGL, National Rail under the Rail
+ * Settlement Plan and National Rail Enquiries licences. Zips loaded by hand
+ * carry their own terms, which the app cannot know.
+ */
+function creditTimetables(sources: string[]) {
+  const parts: string[] = [];
+  if (sources.includes("national_rail")) {
+    parts.push(
+      'rail: <a href="https://www.raildeliverygroup.com">Rail Delivery Group</a>, <a href="https://www.nationalrail.co.uk">National Rail Enquiries</a> via <a href="https://planarnetwork.github.io/gb-transit/">Planar Network</a>',
+    );
+  }
+  if (sources.some((s) => s !== "national_rail")) {
+    parts.push(`buses: <a href="https://www.bus-data.dft.gov.uk">DfT Bus Open Data Service</a>`);
+  }
+  const credit = parts.length ? `Timetables ${parts.join("; ")}; stops DfT NaPTAN (${OGL})` : "";
+  if (credit === timetableCredit) return;
+  if (timetableCredit) attribution.removeAttribution(timetableCredit);
+  if (credit) attribution.addAttribution(credit);
+  timetableCredit = credit;
+}
+
 async function loadFeeds(
   files: { name: string; data: Uint8Array }[],
   store: boolean,
@@ -536,6 +562,7 @@ async function loadFeeds(
     state.feedFiles = files;
     state.feedArea = area;
     saveJson("feedArea", area);
+    creditTimetables(area?.sources ?? []);
     state.tt = null;
     for (const key of ["station", "rail-station"]) state.sets.delete(key);
     for (const s of gtfsFeatureSets(feed)) state.sets.set(s.key, s);
