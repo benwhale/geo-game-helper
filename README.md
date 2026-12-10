@@ -36,6 +36,11 @@ npm run build    # static site in dist/
    and the other places that matching, measuring and tentacle questions use.
    You can also load a GeoJSON file of points with a `category` property
    (`museum`, `park`, `hospital`, ... see `src/core/poi.ts`).
+   Places come from the public Overpass API. If `overpass-api.de` is busy
+   or unreachable, the app tries `overpass.private.coffee` and then
+   `overpass.kumi.systems` (community-run servers). Every server it asks
+   sees the bounding box of the game area, which is roughly where the
+   players are.
 4. Switch between **I'm hiding** and **I'm seeking**.
 
 ### On your phone, served from your computer
@@ -86,7 +91,18 @@ Open Government Licence):
 | Greater Manchester buses and Metrolink | [TfGM GTFS](https://www.data.gov.uk/dataset/gm-public-transport-schedules-gtfs) | GTFS |
 | Historical GB snapshots | [UBDC timetable archive](https://ubdc.ac.uk/news/an-open-access-public-transport-timetable-archive-for-great-britain) | GTFS and TransXChange |
 
-National feeds are far too big for a browser, so trim them to the game
+BODS regional zips load directly: the app reads them in chunks and keeps
+only the game day, so the whole London feed (333 MB zip, 1.6 GB of stop
+times) loads in about 30 seconds on a laptop. Regional downloads are at
+`https://data.bus-data.dft.gov.uk/timetable/download/gtfs-file/<region>/`
+(for example `london`, `north_west`). See [docs/uk-testing.md](docs/uk-testing.md)
+for timings on real data.
+
+On a phone, use a zip cut down with `npm run trim` (below): a whole
+regional zip is read on the main thread and kept in memory to reload other
+dates, which is likely to freeze or crash a mobile browser.
+
+The all-England feed is too big for a browser, so trim it to the game
 area and dates first. This streams the zip, so multi-gigabyte files are fine:
 
 ```sh
