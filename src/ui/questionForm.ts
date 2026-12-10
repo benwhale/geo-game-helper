@@ -4,6 +4,7 @@ import { answerFor, describeQuestion, MissingFeaturesError, tentacleOptions, typ
 import { el, field, options } from "./dom";
 import { fetchWeather, thinPoints, WEATHER_METRICS } from "../core/weather";
 import type { AppState } from "./main";
+import { categoryStyle, icon, ICONS } from "./theme";
 
 export interface FormHelpers {
   pick: (prompt: string, cb: (p: LatLon) => void) => void;
@@ -134,9 +135,10 @@ export function questionForm(
     el(
       "div",
       { class: "pick" },
-      el("code", {}, `${label}: ${value ? `${value.lat.toFixed(5)}, ${value.lon.toFixed(5)}` : "not set"}`),
+      icon(ICONS.pin),
+      el("code", { title: label }, `${label}: ${value ? `${value.lat.toFixed(5)}, ${value.lon.toFixed(5)}` : "not set"}`),
       el("button", { onclick: () => helpers.pick(`Click the map: ${label.toLowerCase()}`, (p) => (set(p), rerender())) }, "Map"),
-      el("button", { onclick: () => helpers.locate((p) => (set(p), rerender())) }, "Here"),
+      el("button", { title: "Use my location", "aria-label": "Use my location", onclick: () => helpers.locate((p) => (set(p), rerender())) }, icon(ICONS.locate)),
     );
 
   const select = (label: string, value: string, opts: { value: string; label: string }[], set: (v: string) => void) =>
@@ -155,15 +157,39 @@ export function questionForm(
       .map((s) => ({ value: s.key, label: `${s.label} (${s.features.length})` }));
 
   const parts: (HTMLElement | null)[] = [];
+  const chooseType = (v: QType) => {
+    d.type = v;
+    d.subject = "";
+    d.answer = v === "tentacles" ? "" : ANSWERS[v as Exclude<QType, "tentacles">][0];
+    if (v === "tentacles") d.radiusM = preset.tentacles[0]?.radiusM ?? MILE_M;
+    if (v === "radar") d.radiusM = preset.radarM[0];
+    d.result = undefined;
+    rerender();
+  };
+  const cat = categoryStyle(d.type);
+  container.style.setProperty("--cat", cat.color);
   parts.push(
-    select("Question", d.type, types, (v) => {
-      d.type = v as QType;
-      d.subject = "";
-      d.answer = v === "tentacles" ? "" : ANSWERS[v as Exclude<QType, "tentacles">][0];
-      if (v === "tentacles") d.radiusM = preset.tentacles[0]?.radiusM ?? MILE_M;
-      if (v === "radar") d.radiusM = preset.radarM[0];
-      d.result = undefined;
-    }),
+    el(
+      "div",
+      { class: "qgrid", role: "radiogroup", "aria-label": "Question type" },
+      types.map((t) => {
+        const c = categoryStyle(t.value);
+        return el(
+          "button",
+          {
+            class: `qtile${t.value === d.type ? " active" : ""}`,
+            style: `--cat:${c.color}`,
+            role: "radio",
+            "aria-checked": String(t.value === d.type),
+            title: t.label,
+            onclick: () => chooseType(t.value),
+          },
+          icon(c.icon),
+          el("span", { class: "qname" }, c.label),
+        );
+      }),
+    ),
+    el("div", { class: "qhead" }, icon(cat.icon), el("div", {}, el("strong", {}, cat.label), el("div", { class: "muted" }, cat.blurb))),
   );
 
   if (d.type === "thermometer") {
@@ -283,11 +309,26 @@ export function questionForm(
       );
     } else {
       parts.push(
-        select(
-          "Hider's answer",
-          d.answer,
-          ANSWERS[d.type].map((a) => ({ value: a, label: a })),
-          (v) => (d.answer = v),
+        el(
+          "div",
+          { class: "field" },
+          el("span", {}, "Hider's answer"),
+          el(
+            "div",
+            { class: "segmented", role: "radiogroup" },
+            ANSWERS[d.type].map((a) =>
+              el(
+                "button",
+                {
+                  class: d.answer === a ? "active" : "",
+                  role: "radio",
+                  "aria-checked": String(d.answer === a),
+                  onclick: (e: Event) => (e.preventDefault(), (d.answer = a), rerender()),
+                },
+                a,
+              ),
+            ),
+          ),
         ),
       );
     }
@@ -296,7 +337,7 @@ export function questionForm(
       el(
         "button",
         {
-          class: "primary",
+          class: "primary wide",
           onclick: async () => {
             const q = toQuestion(d);
             if (typeof q === "string") return void (msg.textContent = q);
@@ -338,7 +379,7 @@ export function questionForm(
       el(
         "button",
         {
-          class: "primary",
+          class: "primary wide",
           onclick: async () => {
             const q = toQuestion({ ...d, answer: d.type === "tentacles" ? "" : ANSWERS[d.type][0] });
             if (typeof q === "string") d.result = q;

@@ -38,6 +38,7 @@ import type { CellLayer } from "./cellLayer";
 import { el, field, options } from "./dom";
 import type { AppState } from "./main";
 import { loadJson, saveJson } from "./store";
+import { categoryStyle, COLORS, icon, ICONS } from "./theme";
 
 /** What the simulator needs from the main app. */
 export interface SimHost {
@@ -297,7 +298,7 @@ export function createSim(host: SimHost) {
     if (!s || !game || app().tab !== "play") return;
     const t = now();
     const clock = document.getElementById("sim-clock");
-    if (clock) clock.textContent = clockText(t);
+    if (clock) clock.replaceChildren(...clockFace(t));
     drawLayer();
 
     if (s.foundAt !== undefined || !isAutomationHost()) return;
@@ -410,6 +411,14 @@ export function createSim(host: SimHost) {
 
   // -------------------------------------------------------------- panel
 
+  /** The big clock and a line on the phase, for the clock card. */
+  function clockFace(t: number): HTMLElement[] {
+    const text = clockText(t);
+    const [time, ...rest] = text.split(" · ");
+    const [hm, sec] = [time.slice(0, -3), time.slice(-3)];
+    return [el("div", { class: "time" }, hm, el("small", {}, sec)), el("div", { class: "phase" }, rest.join(" · "))];
+  }
+
   function clockText(t: number): string {
     if (!s || !game) return "";
     const ph = phase(s, t);
@@ -452,7 +461,7 @@ export function createSim(host: SimHost) {
       ),
       el(
         "button",
-        { class: "primary", onclick: startGame, disabled: !st.feed || !st.settings.origin },
+        { class: "primary wide", onclick: startGame, disabled: !st.feed || !st.settings.origin },
         "Start a new game",
       ),
       !st.feed || !st.settings.origin
@@ -490,11 +499,11 @@ export function createSim(host: SimHost) {
     const c = s!.clock;
     return el(
       "div",
-      { class: "card sim-clock" },
-      el("strong", { id: "sim-clock" }, clockText(now())),
+      { class: `card sim-clock${c.paused ? " paused" : ""}` },
+      el("div", { id: "sim-clock", role: "timer" }, ...clockFace(now())),
       el(
         "div",
-        { class: "row", style: "margin-top:6px" },
+        { class: "row", style: "margin-top:10px" },
         el("button", { class: c.paused ? "primary" : "", onclick: () => setClock({ paused: !c.paused }) }, c.paused ? "▶ Play" : "⏸ Pause"),
         el(
           "select",
@@ -552,9 +561,10 @@ export function createSim(host: SimHost) {
       { class: "card" },
       el(
         "div",
-        {},
-        el("strong", {}, who === "hider" ? "Hider" : "Seekers"),
-        p.riding ? ` · on ${p.line}` : trip ? " · on the way" : "",
+        { class: "who", style: `--who:${who === "hider" ? COLORS.hider : COLORS.seeker}` },
+        el("i"),
+        who === "hider" ? "Hider" : "Seekers",
+        p.riding ? el("span", { class: "chip" }, `on ${p.line}`) : trip ? el("span", { class: "chip" }, "on the way") : null,
       ),
       trip ? el("ol", { class: "legs" }, describeTrip(trip, formatTime).map((x) => el("li", {}, x))) : null,
       el(
@@ -568,9 +578,9 @@ export function createSim(host: SimHost) {
             title: "Set your position by clicking the map",
             onclick: () => host.pick("Click where you are", (pos) => markHere(who, pos)),
           },
-          "I'm here (map)",
+          "On map",
         ),
-        el("button", { disabled: !canPlace, title: "Use this device's location", onclick: () => host.locate((pos) => markHere(who, pos)) }, "GPS"),
+        el("button", { disabled: !canPlace, title: "Use this device's location", onclick: () => host.locate((pos) => markHere(who, pos)) }, icon(ICONS.locate), "GPS"),
       ),
       trip && !p.riding
         ? el("button", { style: "margin-top:4px", onclick: () => markHere(who, p.pos) }, "Stop here")
@@ -588,13 +598,15 @@ export function createSim(host: SimHost) {
     const t = now();
     const late = q.deadline !== undefined && t > q.deadline;
     const pa = q.photoAnswer;
+    const c = categoryStyle(q.category);
     return el(
       "li",
       {},
+      el("span", { class: "qicon", style: `--cat:${c.color}`, title: c.label }, icon(c.icon, "")),
       el(
         "div",
         {},
-        describeAsked(q),
+        el("div", { class: "qtitle" }, describeAsked(q)),
         q.status === "pending" && q.deadline !== undefined
           ? el("div", { class: late ? "status error" : "meta" }, late ? "Answer is overdue" : `Answer due by ${formatTime(q.deadline)}`)
           : null,
@@ -667,31 +679,60 @@ export function createSim(host: SimHost) {
       "div",
       { class: "card" },
       blocked ? el("div", { class: "muted" }, blocked) : null,
-      field(
-        "Category",
-        el(
-          "select",
-          { onchange: (e: Event) => ((askCategory = (e.target as HTMLSelectElement).value as Category), host.render()) },
-          options([{ value: "", label: "Choose..." }, ...cats.map((c) => ({ value: c, label: CATEGORY_LABEL[c] }))], askCategory),
-        ),
+      el(
+        "div",
+        { class: "qgrid", role: "radiogroup", "aria-label": "Question category" },
+        cats.map((c) => {
+          const st = categoryStyle(c);
+          const n = available.filter((m) => m.category === c).length;
+          return el(
+            "button",
+            {
+              class: `qtile${askCategory === c ? " active" : ""}`,
+              style: `--cat:${st.color}`,
+              role: "radio",
+              "aria-checked": String(askCategory === c),
+              title: st.blurb,
+              onclick: () => ((askCategory = askCategory === c ? "" : c), host.render()),
+            },
+            icon(st.icon),
+            el("span", { class: "qname" }, CATEGORY_LABEL[c]),
+            el("span", { class: "count" }, `${n} left`),
+          );
+        }),
       ),
       askCategory
-        ? field(
-            "Question",
+        ? el(
+            "div",
+            { style: `--cat:${categoryStyle(askCategory).color}` },
             el(
-              "select",
-              { onchange: (e: Event) => ((askTemplate = (e.target as HTMLSelectElement).value), host.render()) },
-              options(
-                items.map((m) => ({ value: m.template, label: m.label })),
-                askTemplate,
+              "div",
+              { class: "qhead" },
+              icon(categoryStyle(askCategory).icon),
+              el("div", {}, el("strong", {}, CATEGORY_LABEL[askCategory as Category]), el("div", { class: "muted" }, categoryStyle(askCategory).blurb)),
+            ),
+            el(
+              "div",
+              { class: "qoptions", role: "radiogroup" },
+              items.map((m) =>
+                el(
+                  "button",
+                  {
+                    class: `qoption${m.template === askTemplate ? " active" : ""}`,
+                    role: "radio",
+                    "aria-checked": String(m.template === askTemplate),
+                    onclick: () => ((askTemplate = m.template), host.render()),
+                  },
+                  m.label,
+                ),
               ),
             ),
           )
-        : null,
+        : el("div", { class: "muted" }, "Pick a category to see its questions."),
       needsLine ? el("div", { class: "muted" }, "Only while you are riding a line.") : null,
       el(
         "button",
-        { class: "primary", disabled: !!blocked || !item || needsLine || busy, onclick: () => item && ask(item) },
+        { class: "primary wide", style: askCategory ? `background:${categoryStyle(askCategory).color};border-color:${categoryStyle(askCategory).color}` : undefined, disabled: !!blocked || !item || needsLine || busy, onclick: () => item && ask(item) },
         busy ? "Fetching weather..." : "Ask",
       ),
       el(
@@ -926,7 +967,8 @@ export function createSim(host: SimHost) {
         el(
           "div",
           { style: "flex:1" },
-          el("div", {}, c.kind === "time" ? `Time bonus +${c.minutes![game!.config.size]} min` : c.name),
+          el("div", { class: "kind" }, c.kind === "time" ? "Time bonus" : c.kind === "powerup" ? "Power-up" : "Curse"),
+          el("div", { style: "font-weight:600" }, c.kind === "time" ? `+${c.minutes![game!.config.size]} minutes` : c.name),
           el("div", { class: "meta" }, c.text),
         ),
         ...actions,
@@ -940,7 +982,7 @@ export function createSim(host: SimHost) {
             "div",
             { class: "card banner" },
             el("strong", {}, `You drew ${d.cards.length}: keep ${d.keep}`),
-            el("ul", { class: "list" }, d.cards.map((id) => cardLi(id, keepSel, []))),
+            el("ul", { class: "list hand" }, d.cards.map((id) => cardLi(id, keepSel, []))),
             el(
               "button",
               {
@@ -959,7 +1001,7 @@ export function createSim(host: SimHost) {
       hand.length
         ? el(
             "ul",
-            { class: "list" },
+            { class: "list hand" },
             hand.map((id) => {
               const c = cardType(id);
               const playable = c.kind === "curse" || (c.kind === "powerup" && c.key !== POWERUPS.veto && c.key !== POWERUPS.randomize);
@@ -980,7 +1022,7 @@ export function createSim(host: SimHost) {
                       c.kind === "curse" ? "Cast" : "Play",
                     )
                   : el("span"),
-                el("button", { class: "link", title: "Discard", onclick: () => dispatch({ type: "discard", cards: [id] }, "hider") }, "✕"),
+                el("button", { class: "link", title: "Discard", "aria-label": "Discard", onclick: () => dispatch({ type: "discard", cards: [id] }, "hider") }, icon(ICONS.close)),
               ]);
             }),
           )
@@ -1161,7 +1203,7 @@ export function createSim(host: SimHost) {
       const qq = q.question;
       if (!qq || q.status !== "answered") continue;
       if (qq.type === "radar" || qq.type === "tentacles")
-        L.circle([qq.seeker.lat, qq.seeker.lon], { radius: qq.radiusM, color: "#c0262d", weight: 1.5, dashArray: "6 4", fill: false, renderer: r })
+        L.circle([qq.seeker.lat, qq.seeker.lon], { radius: qq.radiusM, color: categoryStyle(q.category).color, weight: 2.5, dashArray: "8 6", fill: false, renderer: r })
           .bindTooltip(describeAsked(q))
           .addTo(layer);
       if (qq.type === "thermometer")
@@ -1170,26 +1212,26 @@ export function createSim(host: SimHost) {
             [qq.from.lat, qq.from.lon],
             [qq.to.lat, qq.to.lon],
           ],
-          { color: "#c0262d", weight: 2, renderer: r },
+          { color: categoryStyle(q.category).color, weight: 3, renderer: r },
         )
           .bindTooltip(describeAsked(q))
           .addTo(layer);
     }
     for (const x of s.searches)
-      L.circleMarker([x.pos.lat, x.pos.lon], { radius: 4, color: "#555", fillColor: "#fff", fillOpacity: 1, renderer: r })
+      L.circleMarker([x.pos.lat, x.pos.lon], { radius: 5, color: COLORS.ink, weight: 2, fillColor: "#fff", fillOpacity: 1, renderer: r })
         .bindTooltip(`Searched ${formatTime(x.at)}`)
         .addTo(layer);
-    tripLine(s.seeker.trip, "#0b6bcb");
+    tripLine(s.seeker.trip, COLORS.seeker);
     const sp = positionOf(s, "seeker", t).pos;
-    L.circleMarker([sp.lat, sp.lon], { radius: 8, color: "#fff", weight: 2, fillColor: "#0b6bcb", fillOpacity: 1, renderer: r })
+    L.circleMarker([sp.lat, sp.lon], { radius: 9, color: "#fff", weight: 3, fillColor: COLORS.seeker, fillOpacity: 1, renderer: r })
       .bindTooltip("Seekers")
       .addTo(layer);
     if (showHider) {
       if (s.hider.zone)
-        L.circle([s.hider.zone.lat, s.hider.zone.lon], { radius: game.config.zoneRadiusM, color: "#c0262d", weight: 2, fillOpacity: 0.08, renderer: r }).addTo(layer);
-      tripLine(s.hider.trip, "#c0262d");
+        L.circle([s.hider.zone.lat, s.hider.zone.lon], { radius: game.config.zoneRadiusM, color: COLORS.hider, weight: 2.5, fillOpacity: 0.1, renderer: r }).addTo(layer);
+      tripLine(s.hider.trip, COLORS.hider);
       const hp = positionOf(s, "hider", t).pos;
-      L.circleMarker([hp.lat, hp.lon], { radius: 8, color: "#fff", weight: 2, fillColor: "#c0262d", fillOpacity: 1, renderer: r })
+      L.circleMarker([hp.lat, hp.lon], { radius: 9, color: "#fff", weight: 3, fillColor: COLORS.hider, fillOpacity: 1, renderer: r })
         .bindTooltip("Hider")
         .addTo(layer);
     }
