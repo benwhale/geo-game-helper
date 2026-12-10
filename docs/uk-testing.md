@@ -13,7 +13,9 @@ Tube, DLR and a few rail routes. National Rail is not in BODS: see the UK
 timetables table in the README.
 
 Places came from Overpass. `overpass-api.de` was unreachable from the test
-machine and `maps.mail.ru` worked, so the app now tries several servers.
+machine, so the app now tries `overpass.private.coffee` and
+`overpass.kumi.systems` as well. (The one-off test download used another
+public mirror; the app itself does not.)
 
 ## What broke on real data
 
