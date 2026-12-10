@@ -271,3 +271,19 @@ See [docs/design.md](docs/design.md) for the design, and
   action log (`game.ts`), the question menu (`menu.ts`), the computer hider
   (`bot.ts`) and game codes and sync (`share.ts`).
 * `src/ui/`: the Leaflet map and panels (`sim.ts` for the Play tab).
+
+## Data credits
+
+The app shows these on the map when it uses them:
+
+* Map tiles and places: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL).
+* Bus, tram and Tube timetables: Department for Transport
+  [Bus Open Data Service](https://www.bus-data.dft.gov.uk), and stops from
+  DfT NaPTAN, both under the
+  [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
+* National Rail timetable: Rail Delivery Group (Rail Settlement Plan data
+  licence) and National Rail Enquiries (Knowledgebase licence), converted
+  to GTFS by [Planar Network](https://planarnetwork.github.io/gb-transit/).
+* Region boundaries used by the server to pick bus regions: Office for
+  National Statistics, OGL v3.0. Contains OS data © Crown copyright and
+  database right 2025.

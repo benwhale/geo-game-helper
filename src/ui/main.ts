@@ -151,7 +151,7 @@ const nextFrame = () => new Promise((r) => setTimeout(r, 20));
 /** Phone layout: the panel is a bottom sheet over a full-screen map. */
 const narrow = window.matchMedia("(max-width: 760px)");
 const map = L.map("map", { preferCanvas: true, attributionControl: false, zoomSnap: 0.5 }).setView([48.5, 7], 5);
-L.control.attribution({ position: narrow.matches ? "topright" : "bottomright" }).addTo(map);
+const attribution = L.control.attribution({ position: narrow.matches ? "topright" : "bottomright" }).addTo(map);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19,
   className: "basemap",
@@ -507,6 +507,36 @@ async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
   }
 }
 
+/** A credit link that opens in a new tab, so a tap mid-game does not leave the app. */
+const credit = (href: string, text: string, title = text) =>
+  `<a href="${href}" target="_blank" rel="noopener" title="${title}">${text}</a>`;
+let timetableCredit = "";
+
+/**
+ * Credit the timetables the server fetched, on the map as their licences
+ * ask: BODS and NaPTAN under the OGL, National Rail under the Rail
+ * Settlement Plan and National Rail Enquiries licences. Zips loaded by hand
+ * carry their own terms, which the app cannot know. Kept short, as it sits
+ * over the map on phones; hovering a link gives the full name.
+ */
+function creditTimetables(sources: string[]) {
+  const parts: string[] = [];
+  if (sources.includes("national_rail")) {
+    parts.push(
+      `${credit("https://www.raildeliverygroup.com", "RDG", "Rail Delivery Group")}/${credit("https://www.nationalrail.co.uk", "NRE", "National Rail Enquiries")} via ${credit("https://planarnetwork.github.io/gb-transit/", "Planar")}`,
+    );
+  }
+  if (sources.some((s) => s !== "national_rail")) {
+    parts.push(credit("https://www.bus-data.dft.gov.uk", "DfT BODS", "DfT Bus Open Data Service"));
+  }
+  const ogl = credit("https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/", "OGL", "Open Government Licence v3.0");
+  const text = parts.length ? `Timetables ${parts.join(", ")}, NaPTAN (${ogl})` : "";
+  if (text === timetableCredit) return;
+  if (timetableCredit) attribution.removeAttribution(timetableCredit);
+  if (text) attribution.addAttribution(text);
+  timetableCredit = text;
+}
+
 async function loadFeeds(
   files: { name: string; data: Uint8Array }[],
   store: boolean,
@@ -536,6 +566,7 @@ async function loadFeeds(
     state.feedFiles = files;
     state.feedArea = area;
     saveJson("feedArea", area);
+    creditTimetables(area?.sources ?? []);
     state.tt = null;
     for (const key of ["station", "rail-station"]) state.sets.delete(key);
     for (const s of gtfsFeatureSets(feed)) state.sets.set(s.key, s);
