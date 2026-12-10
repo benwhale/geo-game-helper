@@ -272,6 +272,61 @@ describe("computer photos", () => {
     expect(p?.title).toBe("Near.JPG");
     expect(url).toContain("ggsradius=400");
   });
+
+  it("passes over photos whose title names the place, and credits neutrally", async () => {
+    const { nearbyPhoto, placeWords } = await import("../src/core/sim/photos");
+    const body = {
+      query: {
+        pages: {
+          1: {
+            title: "File:Old Trafford, trams - geograph.org.uk - 2166443.jpg",
+            coordinates: [offset(ORIGIN, 20, 0)],
+            imageinfo: [{ thumburl: "named.jpg", descriptionurl: "p1" }],
+          },
+          2: {
+            title: "File:IMG 2041.jpg",
+            coordinates: [offset(ORIGIN, 200, 0)],
+            imageinfo: [
+              {
+                thumburl: "plain.jpg",
+                descriptionurl: "p2",
+                extmetadata: {
+                  Artist: { value: '<a href="//x">Jane &amp; Co</a>' },
+                  LicenseShortName: { value: "CC BY-SA 2.0" },
+                },
+              },
+            ],
+          },
+        },
+      },
+    };
+    const fake = (async () => ({ ok: true, json: async () => body })) as unknown as typeof fetch;
+    const p = await nearbyPhoto(ORIGIN, 400, fake, ["Old Trafford", "Trafford Bar"]);
+    expect(p?.image).toBe("plain.jpg");
+    expect(p?.namesPlace).toBe(false);
+    expect(p?.author).toBe("Jane & Co");
+    expect(p?.license).toBe("CC BY-SA 2.0");
+    // Common words like "Old" or "Station" don't count as naming a place.
+    expect([...placeWords(["Old Trafford Station"])]).toEqual(["trafford"]);
+    // With nothing else, the naming photo is still used.
+    const only = { query: { pages: { 1: body.query.pages[1] } } };
+    const p2 = await nearbyPhoto(ORIGIN, 400, (async () => ({ ok: true, json: async () => only })) as unknown as typeof fetch, [
+      "Old Trafford",
+    ]);
+    expect(p2?.namesPlace).toBe(true);
+  });
+
+  it("embeds the image so its file name isn't shown", async () => {
+    const { imageAsDataUrl } = await import("../src/core/sim/photos");
+    const img = (type: string) =>
+      (async () => ({
+        ok: true,
+        headers: new Headers({ "content-type": type }),
+        arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+      })) as unknown as typeof fetch;
+    expect(await imageAsDataUrl("x", img("image/jpeg"))).toBe("data:image/jpeg;base64,AQID");
+    expect(await imageAsDataUrl("x", img("text/html"))).toBeNull();
+  });
 });
 
 describe("zone lock", () => {
