@@ -58,9 +58,10 @@ run(tailscale, ["serve", "--bg", "--yes", String(PORT)], { shell: false });
 const require = createRequire(import.meta.url);
 const vitePkg = require.resolve("vite/package.json");
 const viteBin = join(dirname(vitePkg), require(vitePkg).bin.vite);
-const viteArgs = dev
-  ? [viteBin, "--port", String(PORT), "--strictPort"]
-  : [viteBin, "preview", "--port", String(PORT), "--strictPort"];
+// Bind to 127.0.0.1 explicitly: tailscale serve proxies to 127.0.0.1, but
+// Vite's default "localhost" can resolve to ::1 only (as on Windows).
+const common = ["--host", "127.0.0.1", "--port", String(PORT), "--strictPort"];
+const viteArgs = dev ? [viteBin, ...common] : [viteBin, "preview", ...common];
 const server = spawn(process.execPath, viteArgs, { stdio: "inherit" });
 
 console.log(`\nOpen this on your phone (it must be signed in to Tailscale):\n\n  https://${host}/\n`);
