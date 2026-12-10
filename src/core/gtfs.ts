@@ -1,9 +1,12 @@
-import { unzipSync } from "fflate";
-import { parseCsv } from "./csv";
+import { CsvStream } from "./csv";
+import { listZip, streamZipEntry, type ZipEntry } from "./zip";
 import { haversine, type LatLon } from "./geo";
 
 /** Same-named stops without a parent station within this distance form one station. */
 export const STOP_CLUSTER_M = 150;
+
+/** A parent station further than this from the middle of its platforms is misplaced. */
+export const PARENT_MAX_OFFSET_M = 1000;
 
 /** Stop name without stop letters, bay numbers or bracketed indicators. */
 export function cleanStopName(name: string): string {
@@ -52,8 +55,27 @@ interface TripRaw {
   id: string;
   route: number;
   service: string;
-  /** Pairs of [stop index, arrival s, departure s], ordered by stop_sequence. */
-  stopTimes: { seq: number; stop: number; arr: number; dep: number }[];
+  /** This trip's stop times are rows first .. first + count - 1 of GtfsFeed.stopTimes. */
+  first: number;
+  count: number;
+}
+
+/**
+ * All stop times, grouped by trip and ordered by stop_sequence. Flat typed
+ * arrays, because a big city has tens of millions of them.
+ */
+export interface StopTimes {
+  stop: Int32Array;
+  arr: Int32Array;
+  dep: Int32Array;
+}
+
+export interface LoadOptions {
+  /**
+   * Keep only trips that run on one of these dates (YYYYMMDD). Regional
+   * feeds hold months of timetables; a game needs one or two days.
+   */
+  dates?: string[];
 }
 
 interface Frequency {
@@ -73,6 +95,7 @@ export interface GtfsFeed {
   stations: Station[];
   routes: Route[];
   trips: TripRaw[];
+  stopTimes: StopTimes;
   calendars: Map<string, Calendar>;
   /** service_id -> date (YYYYMMDD) -> 1 added, 2 removed */
   exceptions: Map<string, Map<string, number>>;
@@ -81,11 +104,19 @@ export interface GtfsFeed {
   dateRange: [string, string] | null;
   /** Minimum change time at a stop (transfers.txt, same stop, type 2), seconds. */
   minTransfer: Map<number, number>;
+  /** When the feed was loaded for some dates only, those dates (YYYYMMDD). */
+  loadedDates?: string[];
 }
 
 /** Parse "HH:MM:SS" (hours may exceed 24) to seconds. NaN when empty. */
 export function parseGtfsTime(t: string): number {
   if (!t) return NaN;
+  // Fast path for the usual "HH:MM:SS".
+  if (t.length === 8 && t.charCodeAt(2) === 58 && t.charCodeAt(5) === 58) {
+    const d = (k: number) => t.charCodeAt(k) - 48;
+    const v = (d(0) * 10 + d(1)) * 3600 + (d(3) * 10 + d(4)) * 60 + d(6) * 10 + d(7);
+    if (v >= 0) return v;
+  }
   const parts = t.split(":");
   if (parts.length < 2) return NaN;
   return +parts[0] * 3600 + +parts[1] * 60 + (parts[2] ? +parts[2] : 0);
@@ -105,30 +136,106 @@ export function formatDuration(seconds: number): string {
   return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`;
 }
 
-/** Unzip a GTFS archive (files may sit in a subfolder) and parse it. */
-export function loadGtfsZip(zip: Uint8Array): GtfsFeed {
-  const files = unzipSync(zip, {
-    filter: (f) => f.name.toLowerCase().endsWith(".txt"),
+/** Reads GTFS tables row by row, whatever they are stored in. */
+interface TableSource {
+  has(file: string): boolean;
+  /** Calls makeRow with the header, then the returned function per row. */
+  read(file: string, makeRow: (header: string[]) => (fields: string[]) => void): void;
+}
+
+/** Rows as objects keyed by header, for the small tables. */
+function readRows(src: TableSource, file: string, onRow: (r: Record<string, string>) => void): void {
+  src.read(file, (header) => (f) => {
+    const r: Record<string, string> = {};
+    for (let k = 0; k < header.length; k++) r[header[k]] = (f[k] ?? "").trim();
+    onRow(r);
   });
-  const texts = new Map<string, string>();
-  const dec = new TextDecoder("utf-8");
-  for (const [name, data] of Object.entries(files)) {
-    const base = name.split("/").pop()!.toLowerCase();
-    texts.set(base, dec.decode(data));
+}
+
+/**
+ * Unzip a GTFS archive (files may sit in a subfolder) and parse it. Each
+ * file is decompressed and parsed in chunks, so a regional feed whose
+ * stop_times.txt is far bigger than the largest possible string (about
+ * 512 MB) still loads. shapes.txt is never read.
+ */
+export function loadGtfsZip(
+  zip: Uint8Array,
+  opts: LoadOptions & { onProgress?: (file: string, fraction: number) => void } = {},
+): GtfsFeed {
+  const entries = new Map<string, ZipEntry>();
+  for (const e of listZip(zip)) {
+    const base = e.name.split("/").pop()!.toLowerCase();
+    if (base.endsWith(".txt")) entries.set(base, e);
   }
-  return parseGtfs(texts);
+  return parseSource(
+    {
+      has: (f) => entries.has(f),
+      read(file, makeRow) {
+        const e = entries.get(file);
+        if (!e) return;
+        const dec = new TextDecoder("utf-8");
+        let onRow: ((f: string[]) => void) | null = null;
+        const csv = new CsvStream(
+          (h) => (onRow = makeRow(h)),
+          (f) => onRow!(f),
+        );
+        let done = 0;
+        streamZipEntry(zip, e, (bytes, final) => {
+          csv.push(dec.decode(bytes, { stream: !final }));
+          done += bytes.length;
+          opts.onProgress?.(file, e.size ? done / e.size : 1);
+        });
+        csv.end();
+      },
+    },
+    opts,
+  );
 }
 
 /** Parse GTFS from a map of file name (e.g. "stops.txt") to contents. */
-export function parseGtfs(files: Map<string, string>): GtfsFeed {
-  const get = (n: string) => files.get(n) ?? "";
-  if (!files.has("stops.txt") || !files.has("stop_times.txt") || !files.has("trips.txt")) {
+export function parseGtfs(files: Map<string, string>, opts: LoadOptions = {}): GtfsFeed {
+  return parseSource(
+    {
+      has: (f) => files.has(f),
+      read(file, makeRow) {
+        const text = files.get(file);
+        if (text === undefined) return;
+        let onRow: ((f: string[]) => void) | null = null;
+        const csv = new CsvStream(
+          (h) => (onRow = makeRow(h)),
+          (f) => onRow!(f),
+        );
+        csv.push(text);
+        csv.end();
+      },
+    },
+    opts,
+  );
+}
+
+/** Growable Int32Array. */
+class IntBuf {
+  a = new Int32Array(1 << 16);
+  n = 0;
+  push(v: number) {
+    if (this.n === this.a.length) {
+      const b = new Int32Array(Math.ceil(this.a.length * 1.5));
+      b.set(this.a);
+      this.a = b;
+    }
+    this.a[this.n++] = v;
+  }
+}
+
+/** Parse GTFS from a map of file name (e.g. "stops.txt") to contents. */
+function parseSource(src: TableSource, opts: LoadOptions): GtfsFeed {
+  if (!src.has("stops.txt") || !src.has("stop_times.txt") || !src.has("trips.txt")) {
     throw new Error("Not a GTFS feed: stops.txt, trips.txt and stop_times.txt are required");
   }
 
   // Stops and stations.
   const rawStops: Record<string, string>[] = [];
-  parseCsv(get("stops.txt"), (r) => rawStops.push(r));
+  readRows(src, "stops.txt", (r) => rawStops.push(r));
   const parents = new Map<string, Record<string, string>>();
   for (const r of rawStops) if (r.location_type === "1") parents.set(r.stop_id, r);
 
@@ -192,19 +299,23 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     s.lat = s.stops.reduce((a, i) => a + stops[i].lat, 0) / s.stops.length;
     s.lon = s.stops.reduce((a, i) => a + stops[i].lon, 0) / s.stops.length;
   }
-  // Fix up stations whose parent had no usable coordinates.
+  // Fix up stations whose parent has no usable coordinates, or sits far
+  // from its own platforms: NaPTAN puts Belsize Park tube station's parent
+  // in the Irish Sea. Those move to the middle of their platforms.
   for (const s of stations) {
-    if (!Number.isFinite(s.lat) || !Number.isFinite(s.lon) || (s.lat === 0 && s.lon === 0)) {
-      const first = stops[s.stops[0]];
-      s.lat = first.lat;
-      s.lon = first.lon;
+    const lat = s.stops.reduce((a, i) => a + stops[i].lat, 0) / s.stops.length;
+    const lon = s.stops.reduce((a, i) => a + stops[i].lon, 0) / s.stops.length;
+    const bad = !Number.isFinite(s.lat) || !Number.isFinite(s.lon) || (s.lat === 0 && s.lon === 0);
+    if (bad || haversine(s, { lat, lon }) > PARENT_MAX_OFFSET_M) {
+      s.lat = lat;
+      s.lon = lon;
     }
   }
 
   // Routes.
   const routes: Route[] = [];
   const routeIdx = new Map<string, number>();
-  parseCsv(get("routes.txt"), (r) => {
+  readRows(src, "routes.txt", (r) => {
     routeIdx.set(r.route_id, routes.length);
     routes.push({
       id: r.route_id,
@@ -215,51 +326,12 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     });
   });
 
-  // Trips.
-  const trips: TripRaw[] = [];
-  const tripIdx = new Map<string, number>();
-  parseCsv(get("trips.txt"), (r) => {
-    let route = routeIdx.get(r.route_id);
-    if (route === undefined) {
-      route = routes.length;
-      routeIdx.set(r.route_id, route);
-      routes.push({ id: r.route_id, shortName: r.route_id, longName: "", type: 3 });
-    }
-    tripIdx.set(r.trip_id, trips.length);
-    trips.push({ id: r.trip_id, route, service: r.service_id, stopTimes: [] });
-  });
-
-  // Stop times.
-  parseCsv(get("stop_times.txt"), (r) => {
-    const t = tripIdx.get(r.trip_id);
-    const s = stopIdx.get(r.stop_id);
-    if (t === undefined || s === undefined) return;
-    let arr = parseGtfsTime(r.arrival_time);
-    let dep = parseGtfsTime(r.departure_time);
-    if (Number.isNaN(arr)) arr = dep;
-    if (Number.isNaN(dep)) dep = arr;
-    if (Number.isNaN(arr)) return; // untimed stop, skipped
-    trips[t].stopTimes.push({ seq: +r.stop_sequence, stop: s, arr, dep });
-  });
-  for (const t of trips) {
-    t.stopTimes.sort((a, b) => a.seq - b.seq);
-    const seen = new Set<number>();
-    for (const st of t.stopTimes) {
-      const station = stops[st.stop].station;
-      if (!seen.has(station)) {
-        seen.add(station);
-        const rs = stations[station].routes;
-        if (!rs.includes(t.route)) rs.push(t.route);
-      }
-    }
-  }
-
   // Calendars.
   const calendars = new Map<string, Calendar>();
   let minDate = "99999999";
   let maxDate = "00000000";
   const dayKeys = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
-  parseCsv(get("calendar.txt"), (r) => {
+  readRows(src, "calendar.txt", (r) => {
     calendars.set(r.service_id, {
       days: dayKeys.map((k) => r[k] === "1"),
       start: r.start_date,
@@ -269,7 +341,7 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     if (r.end_date > maxDate) maxDate = r.end_date;
   });
   const exceptions = new Map<string, Map<string, number>>();
-  parseCsv(get("calendar_dates.txt"), (r) => {
+  readRows(src, "calendar_dates.txt", (r) => {
     let m = exceptions.get(r.service_id);
     if (!m) exceptions.set(r.service_id, (m = new Map()));
     m.set(r.date, +r.exception_type);
@@ -279,9 +351,77 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     }
   });
 
+  let keepService: ((id: string) => boolean) | null = null;
+  if (opts.dates?.length) {
+    const keep = new Set<string>();
+    for (const d of opts.dates) for (const id of activeServices({ calendars, exceptions }, d)) keep.add(id);
+    keepService = (id) => keep.has(id);
+  }
+
+  // Trips.
+  const trips: TripRaw[] = [];
+  const tripIdx = new Map<string, number>();
+  readRows(src, "trips.txt", (r) => {
+    if (keepService && !keepService(r.service_id)) return;
+    let route = routeIdx.get(r.route_id);
+    if (route === undefined) {
+      route = routes.length;
+      routeIdx.set(r.route_id, route);
+      routes.push({ id: r.route_id, shortName: r.route_id, longName: "", type: 3 });
+    }
+    tripIdx.set(r.trip_id, trips.length);
+    trips.push({ id: r.trip_id, route, service: r.service_id, first: 0, count: 0 });
+  });
+
+  // Stop times, read by column index into flat typed arrays.
+  const rTrip = new IntBuf();
+  const rSeq = new IntBuf();
+  const rStop = new IntBuf();
+  const rArr = new IntBuf();
+  const rDep = new IntBuf();
+  src.read("stop_times.txt", (header) => {
+    const col = (n: string) => header.indexOf(n);
+    const [tid, at, dt, sid, seq] = ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"].map(col);
+    const get = (f: string[], i: number) => (i < 0 ? "" : (f[i] ?? "").trim());
+    let lastId: string | undefined;
+    let lastTrip: number | undefined;
+    return (f) => {
+      const id = get(f, tid);
+      if (id !== lastId) {
+        lastId = id;
+        lastTrip = tripIdx.get(id);
+      }
+      if (lastTrip === undefined) return;
+      const s = stopIdx.get(get(f, sid));
+      if (s === undefined) return;
+      let arr = parseGtfsTime(get(f, at));
+      let dep = parseGtfsTime(get(f, dt));
+      if (Number.isNaN(arr)) arr = dep;
+      if (Number.isNaN(dep)) dep = arr;
+      if (Number.isNaN(arr)) return; // untimed stop, skipped
+      rTrip.push(lastTrip);
+      rSeq.push(+get(f, seq));
+      rStop.push(s);
+      rArr.push(arr);
+      rDep.push(dep);
+    };
+  });
+  const stopTimes = groupStopTimes(trips, rTrip, rSeq, rStop, rArr, rDep);
+  for (const t of trips) {
+    const seen = new Set<number>();
+    for (let k = t.first; k < t.first + t.count; k++) {
+      const station = stops[stopTimes.stop[k]].station;
+      if (!seen.has(station)) {
+        seen.add(station);
+        const rs = stations[station].routes;
+        if (!rs.includes(t.route)) rs.push(t.route);
+      }
+    }
+  }
+
   // Frequencies.
   const frequencies = new Map<number, Frequency[]>();
-  parseCsv(get("frequencies.txt"), (r) => {
+  readRows(src, "frequencies.txt", (r) => {
     const t = tripIdx.get(r.trip_id);
     if (t === undefined) return;
     let f = frequencies.get(t);
@@ -296,14 +436,14 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
   // Interchange times. UK rail feeds converted from CIF set these at big
   // stations (often 5 to 15 minutes).
   const minTransfer = new Map<number, number>();
-  parseCsv(get("transfers.txt"), (r) => {
+  readRows(src, "transfers.txt", (r) => {
     if (r.transfer_type !== "2" || r.from_stop_id !== r.to_stop_id) return;
     const st = stopIdx.get(r.from_stop_id);
     const secs = +r.min_transfer_time;
     if (st !== undefined && Number.isFinite(secs)) minTransfer.set(st, secs);
   });
   // A minimum change time set on a parent station applies to its platforms.
-  parseCsv(get("transfers.txt"), (r) => {
+  readRows(src, "transfers.txt", (r) => {
     if (r.transfer_type !== "2" || r.from_stop_id !== r.to_stop_id) return;
     const st = stationIdx.get(r.from_stop_id);
     const secs = +r.min_transfer_time;
@@ -316,12 +456,53 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     stations,
     routes,
     trips,
+    stopTimes,
     calendars,
     exceptions,
     frequencies,
     dateRange: minDate <= maxDate ? [minDate, maxDate] : null,
     minTransfer,
+    loadedDates: opts.dates?.length ? [...opts.dates] : undefined,
   };
+}
+
+/** Order rows by trip then stop_sequence and record each trip's range. */
+function groupStopTimes(
+  trips: TripRaw[],
+  rTrip: IntBuf,
+  rSeq: IntBuf,
+  rStop: IntBuf,
+  rArr: IntBuf,
+  rDep: IntBuf,
+): StopTimes {
+  const n = rTrip.n;
+  const tr = rTrip.a;
+  for (let i = 0; i < n; i++) trips[tr[i]].count++;
+  let o = 0;
+  for (const t of trips) (t.first = o), (o += t.count);
+  // Counting sort by trip (stable, so file order is kept within a trip).
+  const fill = new Int32Array(trips.length);
+  const order = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = tr[i];
+    order[trips[t].first + fill[t]++] = i;
+  }
+  const seq = rSeq.a;
+  for (const t of trips) {
+    for (let k = t.first + 1; k < t.first + t.count; k++) {
+      if (seq[order[k]] < seq[order[k - 1]]) {
+        const part = Array.from(order.subarray(t.first, t.first + t.count)).sort((a, b) => seq[a] - seq[b]);
+        order.set(part, t.first);
+        break;
+      }
+    }
+  }
+  const pick = (src: Int32Array) => {
+    const out = new Int32Array(n);
+    for (let k = 0; k < n; k++) out[k] = src[order[k]];
+    return out;
+  };
+  return { stop: pick(rStop.a), arr: pick(rArr.a), dep: pick(rDep.a) };
 }
 
 /** Weekday index for a YYYYMMDD date, 0 = Monday. */
@@ -336,7 +517,16 @@ export function addDays(date: string, n: number): string {
   return d.toISOString().slice(0, 10).replace(/-/g, "");
 }
 
-export function activeServices(feed: GtfsFeed, date: string): Set<string> {
+/**
+ * Whether a feed loaded with LoadOptions.dates can run a game on this day.
+ * The day before must be loaded too, for trips that run past midnight.
+ */
+export function feedCoversDay(feed: Pick<GtfsFeed, "loadedDates">, day: string): boolean {
+  const loaded = feed.loadedDates;
+  return !loaded || (loaded.includes(day) && loaded.includes(addDays(day, -1)));
+}
+
+export function activeServices(feed: Pick<GtfsFeed, "calendars" | "exceptions">, date: string): Set<string> {
   const active = new Set<string>();
   const wd = weekday(date);
   for (const [id, c] of feed.calendars) {
@@ -375,26 +565,48 @@ export function buildTimetable(feed: GtfsFeed, date: string): Timetable {
     [activeServices(feed, addDays(date, -1)), -86400],
     [activeServices(feed, date), 0],
   ];
-  const conns: [number, number, number, number, number][] = [];
+  const st = feed.stopTimes;
   const tripRoute: number[] = [];
+  // Connections are written straight into growable typed arrays: a big
+  // city has millions per day, too many for one JS array each.
+  let cap = 1 << 16;
+  let n = 0;
+  let depStop = new Int32Array(cap);
+  let arrStop = new Int32Array(cap);
+  let depTime = new Int32Array(cap);
+  let arrTime = new Int32Array(cap);
+  let trip = new Int32Array(cap);
+  const grow = () => {
+    cap = Math.ceil(cap * 1.5);
+    const g = (a: Int32Array) => {
+      const b = new Int32Array(cap);
+      b.set(a);
+      return b;
+    };
+    depStop = g(depStop);
+    arrStop = g(arrStop);
+    depTime = g(depTime);
+    arrTime = g(arrTime);
+    trip = g(trip);
+  };
 
-  const emit = (
-    t: TripRaw,
-    shift: number,
-  ) => {
-    const sts = t.stopTimes;
-    if (sts.length < 2) return;
-    const last = sts[sts.length - 1].arr + shift;
-    if (last < 0) return; // finished before this day began
+  const emit = (t: TripRaw, shift: number) => {
+    if (t.count < 2) return;
+    const end = t.first + t.count;
+    if (st.arr[end - 1] + shift < 0) return; // finished before this day began
     const inst = tripRoute.length;
     tripRoute.push(t.route);
-    for (let k = 0; k + 1 < sts.length; k++) {
-      const a = sts[k];
-      const b = sts[k + 1];
-      const dep = a.dep + shift;
-      const arr = b.arr + shift;
+    for (let k = t.first; k + 1 < end; k++) {
+      const dep = st.dep[k] + shift;
       if (dep < 0) continue;
-      conns.push([a.stop, b.stop, dep, Math.max(arr, dep), inst]);
+      const arr = st.arr[k + 1] + shift;
+      if (n === cap) grow();
+      depStop[n] = st.stop[k];
+      arrStop[n] = st.stop[k + 1];
+      depTime[n] = dep;
+      arrTime[n] = Math.max(arr, dep);
+      trip[n] = inst;
+      n++;
     }
   };
 
@@ -402,11 +614,11 @@ export function buildTimetable(feed: GtfsFeed, date: string): Timetable {
     for (const [services, dayShift] of days) {
       if (!services.has(t.service)) continue;
       const freqs = feed.frequencies.get(ti);
-      if (!freqs || t.stopTimes.length === 0) {
+      if (!freqs || t.count === 0) {
         emit(t, dayShift);
         continue;
       }
-      const base = t.stopTimes[0].dep;
+      const base = st.dep[t.first];
       for (const f of freqs) {
         if (!(f.headway > 0)) continue;
         for (let start = f.start; start < f.end; start += f.headway) {
@@ -416,28 +628,40 @@ export function buildTimetable(feed: GtfsFeed, date: string): Timetable {
     }
   });
 
-  conns.sort((a, b) => a[2] - b[2] || a[3] - b[3]);
-  const n = conns.length;
-  const tt: Timetable = {
+  // Sort by departure, then arrival: two stable counting-sort passes
+  // (least significant key first), linear in the number of connections.
+  let order: Int32Array = new Int32Array(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  order = countingSort(order, arrTime);
+  order = countingSort(order, depTime);
+  const pick = (src: Int32Array) => {
+    const out = new Int32Array(n);
+    for (let i = 0; i < n; i++) out[i] = src[order[i]];
+    return out;
+  };
+  return {
     feed,
     date,
-    depStop: new Int32Array(n),
-    arrStop: new Int32Array(n),
-    depTime: new Int32Array(n),
-    arrTime: new Int32Array(n),
-    trip: new Int32Array(n),
+    depStop: pick(depStop),
+    arrStop: pick(arrStop),
+    depTime: pick(depTime),
+    arrTime: pick(arrTime),
+    trip: pick(trip),
     tripRoute: Int32Array.from(tripRoute),
     length: n,
   };
-  for (let i = 0; i < n; i++) {
-    const c = conns[i];
-    tt.depStop[i] = c[0];
-    tt.arrStop[i] = c[1];
-    tt.depTime[i] = c[2];
-    tt.arrTime[i] = c[3];
-    tt.trip[i] = c[4];
-  }
-  return tt;
+}
+
+/** Stable sort of the indices in order by key[index] (non-negative ints). */
+function countingSort(order: Int32Array, key: Int32Array): Int32Array {
+  let max = 0;
+  for (let i = 0; i < order.length; i++) if (key[order[i]] > max) max = key[order[i]];
+  const count = new Int32Array(max + 2);
+  for (let i = 0; i < order.length; i++) count[key[order[i]] + 1]++;
+  for (let k = 1; k < count.length; k++) count[k] += count[k - 1];
+  const out = new Int32Array(order.length);
+  for (let i = 0; i < order.length; i++) out[count[key[order[i]]]++] = order[i];
+  return out;
 }
 
 /**
@@ -453,11 +677,17 @@ export function mergeFeeds(feeds: GtfsFeed[]): GtfsFeed {
     stations: [],
     routes: [],
     trips: [],
+    stopTimes: {
+      stop: new Int32Array(feeds.reduce((a, f) => a + f.stopTimes.stop.length, 0)),
+      arr: new Int32Array(feeds.reduce((a, f) => a + f.stopTimes.arr.length, 0)),
+      dep: new Int32Array(feeds.reduce((a, f) => a + f.stopTimes.dep.length, 0)),
+    },
     calendars: new Map(),
     exceptions: new Map(),
     frequencies: new Map(),
     dateRange: null,
     minTransfer: new Map(),
+    loadedDates: feeds[0].loadedDates,
   };
   feeds.forEach((f, k) => {
     const p = `${k}:`;
@@ -465,6 +695,11 @@ export function mergeFeeds(feeds: GtfsFeed[]): GtfsFeed {
     const stationOff = out.stations.length;
     const routeOff = out.routes.length;
     const tripOff = out.trips.length;
+    const stOff = feeds.slice(0, k).reduce((a, g) => a + g.stopTimes.stop.length, 0);
+    const st = f.stopTimes;
+    for (let i = 0; i < st.stop.length; i++) out.stopTimes.stop[stOff + i] = st.stop[i] + stopOff;
+    out.stopTimes.arr.set(st.arr, stOff);
+    out.stopTimes.dep.set(st.dep, stOff);
     for (const s of f.stops) out.stops.push({ ...s, id: p + s.id, station: s.station + stationOff });
     for (const s of f.stations)
       out.stations.push({
@@ -479,7 +714,8 @@ export function mergeFeeds(feeds: GtfsFeed[]): GtfsFeed {
         id: p + t.id,
         route: t.route + routeOff,
         service: p + t.service,
-        stopTimes: t.stopTimes.map((st) => ({ ...st, stop: st.stop + stopOff })),
+        first: t.first + stOff,
+        count: t.count,
       });
     for (const [id, c] of f.calendars) out.calendars.set(p + id, c);
     for (const [id, e] of f.exceptions) out.exceptions.set(p + id, e);

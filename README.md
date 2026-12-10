@@ -36,7 +36,75 @@ npm run build    # static site in dist/
    and the other places that matching, measuring and tentacle questions use.
    You can also load a GeoJSON file of points with a `category` property
    (`museum`, `park`, `hospital`, ... see `src/core/poi.ts`).
+   Places come from the public Overpass API. If `overpass-api.de` is busy
+   or unreachable, the app tries `overpass.private.coffee` and then
+   `overpass.kumi.systems` (community-run servers). Every server it asks
+   sees the bounding box of the game area, which is roughly where the
+   players are.
 4. Switch between **I'm hiding** and **I'm seeking**.
+
+### On your phone, served from your computer
+
+Phones only allow location access on HTTPS pages, so the easiest way to use
+it during a game is to serve it from your computer over
+[Tailscale](https://tailscale.com):
+
+1. Install Tailscale on the computer and the phone, signed in to the same
+   account.
+2. On the computer, run:
+
+   ```sh
+   npm install
+   npm run phone
+   ```
+
+   This builds the app, serves it with `vite preview`, and puts it behind
+   `tailscale serve`, which gives it a real HTTPS certificate on your
+   `*.ts.net` name. It prints the URL to open on the phone, such as
+   `https://my-pc.tailnet-name.ts.net:8443/`. It uses its own HTTPS port
+   (8443) so it can run alongside other apps you serve with Tailscale on
+   the usual port 443; set `PHONE_HTTPS_PORT` to pick another one.
+3. The first time, Tailscale prints a link to turn on Serve (HTTPS) for your
+   tailnet. Open it, approve, and the command carries on.
+
+Press Ctrl+C to stop; that removes this app's Tailscale serve config and
+leaves anything else alone. Use
+`npm run phone -- --dev` to serve the dev server with live reload instead.
+Only devices on your tailnet can reach it; nothing is public.
+
+The phone has its own browser storage, so load the timetable (ideally a
+trimmed zip from `npm run trim`) and any places file **on the phone**.
+Nothing is shared from the computer's browser.
+
+If the script is killed without a chance to clean up (for example the
+window is closed), the serve config can stay on. Check it with
+`tailscale serve status` and clear just this app with
+`tailscale serve --https=8443 off` (`tailscale serve reset` clears
+everything, including other apps).
+
+### Always on, with Docker
+
+To keep it running whenever the computer is on, and pick up new versions
+of `main` by itself, run it in Docker (Docker Desktop on Windows or macOS):
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --build
+tailscale serve --bg --https=10000 http://127.0.0.1:4173
+```
+
+The container clones this repository, builds it and serves it on
+`127.0.0.1:4173` (only this computer can reach it directly). Every five
+minutes it checks `main` for new commits and rebuilds; if a build fails it
+keeps serving the last good one. It restarts with Docker, and Tailscale
+remembers the `serve` setting, so after a reboot the app comes back on its
+own as long as Docker Desktop starts at login.
+
+Pick any free HTTPS port for `--https` (see `tailscale serve status`) so it
+does not clash with other apps you serve. Change `BRANCH` or
+`UPDATE_INTERVAL` in `deploy/docker-compose.yml` to follow another branch
+or check more or less often. `docker logs geo-game-helper-web-1` shows the
+builds. Stop it with `docker compose -f deploy/docker-compose.yml down`.
+While it runs, `npm run phone` cannot use port 4173.
 
 ## Playing a simulated game
 
@@ -82,7 +150,18 @@ Open Government Licence):
 | Greater Manchester buses and Metrolink | [TfGM GTFS](https://www.data.gov.uk/dataset/gm-public-transport-schedules-gtfs) | GTFS |
 | Historical GB snapshots | [UBDC timetable archive](https://ubdc.ac.uk/news/an-open-access-public-transport-timetable-archive-for-great-britain) | GTFS and TransXChange |
 
-National feeds are far too big for a browser, so trim them to the game
+BODS regional zips load directly: the app reads them in chunks and keeps
+only the game day, so the whole London feed (333 MB zip, 1.6 GB of stop
+times) loads in about 30 seconds on a laptop. Regional downloads are at
+`https://data.bus-data.dft.gov.uk/timetable/download/gtfs-file/<region>/`
+(for example `london`, `north_west`). See [docs/uk-testing.md](docs/uk-testing.md)
+for timings on real data.
+
+On a phone, use a zip cut down with `npm run trim` (below): a whole
+regional zip is read on the main thread and kept in memory to reload other
+dates, which is likely to freeze or crash a mobile browser.
+
+The all-England feed is too big for a browser, so trim it to the game
 area and dates first. This streams the zip, so multi-gigabyte files are fine:
 
 ```sh
