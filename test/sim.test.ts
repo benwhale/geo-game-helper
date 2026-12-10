@@ -471,6 +471,31 @@ describe("curses", () => {
     expect(s.hider.pendingDraws).toHaveLength(0);
   });
 
+  it("Impressionable Consumer skips a question already pending when cast", () => {
+    const ad = id("curse-impressionable-consumer");
+    let s = seeking([ad]);
+    const q0 = { id: "p0", category: "photo" as const, template: "photo:a", label: "Photo", photo: "x" };
+    s = run(s, t1 + 5, { type: "ask", q: q0 }, "seeker").state;
+    s = run(s, t1 + 10, { type: "play", card: ad }).state;
+    s = run(s, t1 + 15, { type: "answer", qid: "p0", answer: null }).state;
+    expect(s.hider.pendingDraws).toHaveLength(1);
+  });
+
+  it("Move freezes the seekers for its full time", () => {
+    const move = id(POWERUPS.move);
+    let s = seeking([move]);
+    const tm = t1 + 600;
+    s = run(s, tm, { type: "play", card: move }).state;
+    expect(phase(s, tm + 60)).toBe("moving");
+    const z = { station: 0, name: "Alpha", lat: ORIGIN.lat, lon: ORIGIN.lon };
+    s = run(s, tm + 120, { type: "moveDone", zone: z }).state;
+    // Settled after 2 minutes, but a small-game Move lasts 10.
+    expect(phase(s, tm + 9 * 60)).toBe("moving");
+    expect(phase(s, tm + 10 * 60)).toBe("seeking");
+    expect(hiddenSeconds(s, tm + 5 * 60)).toBe(600);
+    expect(hiddenSeconds(s, tm + 15 * 60)).toBe(600 + 5 * 60);
+  });
+
   it("Spotty Memory disables a rolled category and rerolls after each question", () => {
     const spotty = id("curse-spotty-memory");
     const tb = id("time-1");

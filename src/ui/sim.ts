@@ -323,6 +323,11 @@ export function createSim(host: SimHost) {
         }
       }
     }
+    // A hider still between zones when the Move time runs out settles at the nearest station.
+    if (s.hider.moving && !s.hider.zone && t >= s.hider.moving.until) {
+      const z = nearestStation(positionOf(s, "hider", t).pos);
+      if (z) dispatch({ type: "moveDone", zone: z }, "system");
+    }
     // Lock a human hider's zone when the hiding period ends.
     if (!s.hider.zone && !s.hider.moving && t >= hideEnd(game.config) && game.config.hider === "human") {
       const z = nearestStation(positionOf(s, "hider", hideEnd(game.config)).pos);
@@ -1159,8 +1164,16 @@ export function createSim(host: SimHost) {
             "div",
             { class: "card banner" },
             el("strong", {}, "Moving"),
-            el("div", { class: "muted" }, `Travel to a new station. You have ${sized(MOVE_MIN, game!.config.size)} minutes (from ${formatTime(s!.hider.moving!.since)}). Your timer is paused and the seekers wait until you settle.`),
             el(
+              "div",
+              { class: "muted" },
+              s!.hider.zone
+                ? `Settled at ${s!.hider.zone.name}. The seekers stay frozen and your timer paused until ${formatTime(s!.hider.moving!.until)}.`
+                : `Travel to a new station by ${formatTime(s!.hider.moving!.until)} (${sized(MOVE_MIN, game!.config.size)} minutes). Your timer is paused and the seekers are frozen until then. If you haven't settled by then, your zone is the nearest station.`,
+            ),
+            s!.hider.zone
+              ? null
+              : el(
               "button",
               {
                 class: "primary",

@@ -7,6 +7,7 @@ import {
   CARD_BY_KEY,
   drawRule,
   fullDeck,
+  MOVE_MIN,
   POWERUPS,
   rng,
   shuffle,
@@ -133,7 +134,8 @@ export interface SimState {
     maxHand: number;
     /** Draws waiting for the hider to choose what to keep, oldest first. */
     pendingDraws: { cards: number[]; keep: number }[];
-    moving: { since: number } | null;
+    /** A Move in progress: the seekers are frozen from since until until (the card's fixed time). */
+    moving: { since: number; until: number } | null;
     pausedS: number;
   };
   seeker: Traveller;
@@ -145,8 +147,8 @@ export interface SimState {
   curses: CastCurse[];
   /** Questions banned by the Curse of the Drained Brain. */
   banned: { template: string; label: string }[];
-  /** The seekers' next answered question earns the hider nothing (Impressionable Consumer). */
-  freeNextAnswer: boolean;
+  /** The next question asked at or after this time earns the hider nothing (Impressionable Consumer). */
+  freeFrom: number | null;
   endgameAt?: number;
   foundAt?: number;
   searches: { at: number; pos: LatLon; distM: number }[];
@@ -228,7 +230,7 @@ export function initialState(config: SimConfig, realNow = 0): SimState {
     asked: [],
     curses: [],
     banned: [],
-    freeNextAnswer: false,
+    freeFrom: null,
     searches: [],
     log: [],
     rejected: [],
@@ -253,7 +255,8 @@ export type Phase = "hiding" | "seeking" | "moving" | "endgame" | "found";
 export function phase(s: SimState, t: number): Phase {
   if (s.foundAt !== undefined) return "found";
   if (s.endgameAt !== undefined) return "endgame";
-  if (s.hider.moving) return "moving";
+  // The Move lasts its full time; past it, only until the hider has a zone again.
+  if (s.hider.moving && (t < s.hider.moving.until || !s.hider.zone)) return "moving";
   if (!s.hider.zone || t < hideEnd(s.config)) return "hiding";
   return "seeking";
 }
@@ -294,7 +297,7 @@ export function curseBlocksQuestion(s: SimState, t: number, q: { template: strin
     if (c.disabled && curseCategory(q.category) === c.disabled)
       return `Curse of Spotty Memory: ${c.disabled} questions are disabled until the next question.`;
     if (c.key === "curse-urban-explorer" && positionOf(s, "seeker", t).riding)
-      return "Curse of the Urban Explorer: no questions on transit or in a station.";
+      return "Curse of the Urban Explorer: no questions on transit or in a station (platforms and station buildings too).";
   }
   return null;
 }
@@ -338,7 +341,9 @@ export function timeBonusMin(s: SimState): number {
 /** Seconds the hider stayed hidden (excluding Move pauses), at time t or when found. */
 export function hiddenSeconds(s: SimState, t: number): number {
   const end = s.foundAt ?? t;
-  return Math.max(0, end - hideEnd(s.config) - s.hider.pausedS - (s.hider.moving ? end - s.hider.moving.since : 0));
+  // pausedS already holds each Move's full time; take back the part still to come.
+  const ahead = s.hider.moving ? Math.max(0, s.hider.moving.until - Math.max(end, s.hider.moving.since)) : 0;
+  return Math.max(0, end - hideEnd(s.config) - s.hider.pausedS + ahead);
 }
 
 // ------------------------------------------------------------------ reducer
@@ -458,7 +463,7 @@ function castCurse(
   s.curses.push(c);
   const txt = curseText(info, s.config.size);
   log(`Hider cast ${info.name}: ${txt.text}`);
-  if (cost.kind === "freeQuestion") s.freeNextAnswer = true;
+  if (cost.kind === "freeQuestion") s.freeFrom = t;
   if (info.key === "curse-drained-brain") {
     s.banned.push(...a.ban!.map((q) => ({ template: q.template, label: q.label })));
     log(`Banned for the rest of the run: ${a.ban!.map((q) => q.label).join(", ")}.`);
@@ -550,8 +555,8 @@ function applyAction(s: SimState, a: Action): void {
       q!.photoAnswer = sanitizePhoto(a.photo);
       log(`Hider answered ${q!.label}${q!.category === "photo" ? " with a photo" : `: ${a.answer ?? "not in reach"}`}`);
       const rule = drawRule(s.config.ruleset, q!.category, isPositive(a.answer));
-      if (s.freeNextAnswer) {
-        s.freeNextAnswer = false;
+      if (s.freeFrom !== null && q!.askedAt >= s.freeFrom) {
+        s.freeFrom = null;
         log("Free question (Curse of the Impressionable Consumer): the hider draws nothing.", "hider");
         return;
       }
@@ -627,11 +632,13 @@ function applyAction(s: SimState, a: Action): void {
           s.hider.hand.push(...draw(s, 1));
           break;
         case POWERUPS.move: {
-          must(ph === "seeking", "Move can only be played after hiding and before the endgame");
+          must(ph === "seeking" && s.hider.zone, "Move can only be played after hiding and before the endgame");
           const zone = s.hider.zone!;
           s.discardPile.push(...s.hider.hand);
           s.hider.hand = [];
-          s.hider.moving = { since: t };
+          const until = t + sized(MOVE_MIN, s.config.size) * 60;
+          s.hider.moving = { since: t, until };
+          s.hider.pausedS += until - t;
           s.hider.zone = null;
           log(`Hider played Move and is changing zone. Their station was ${zone.name}. Seekers must wait.`);
           return;
@@ -664,11 +671,11 @@ function applyAction(s: SimState, a: Action): void {
       return;
     }
     case "moveDone":
-      must(s.hider.moving, "The hider is not moving");
+      must(s.hider.moving && !s.hider.zone, "The hider is not moving");
       settle(s.hider, t);
       s.hider.trip = null;
-      s.hider.pausedS += t - s.hider.moving!.since;
-      s.hider.moving = null;
+      // The seekers stay frozen for the Move's full time even if the hider settles early.
+      if (t >= s.hider.moving!.until) s.hider.moving = null;
       if (haversine(s.hider.pos, a.zone) > s.config.zoneRadiusM) s.hider.pos = { lat: a.zone.lat, lon: a.zone.lon };
       s.hider.zone = a.zone;
       log(`Hider's new zone is ${a.zone.name}.`, "hider");
