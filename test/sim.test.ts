@@ -13,7 +13,11 @@ import {
   phase,
   positionOf,
   replay,
+  step,
+  activeCurses,
+  curseBonusMin,
   timeBonusMin,
+  type SimState,
   type Action,
   type ActionBody,
   type SimConfig,
@@ -21,6 +25,7 @@ import {
 import { botActions, type BotContext } from "../src/core/sim/bot";
 import { questionMenu, randomReplacement } from "../src/core/sim/menu";
 import { encodeGame, decodeGame } from "../src/core/sim/share";
+import { CURSES, curseText } from "../src/core/sim/curses";
 import { DATE, ORIGIN, toyFeed } from "./fixture";
 
 const feed = toyFeed();
@@ -342,5 +347,161 @@ describe("shared games are untrusted", () => {
     expect(() => decodeGame(bad)).toThrow(/damaged/);
     expect(() => decodeGame("HS1:!!!")).toThrow(/damaged/);
     expect(() => decodeGame("nope")).toThrow(/isn't/);
+  });
+});
+
+describe("curses", () => {
+  const t1 = hideEnd(config);
+  const deck = fullDeck();
+  const id = (key: string, nth = 0) => deck.filter((c) => c.key === key)[nth].id;
+  let n = 0;
+  const run = (s: SimState, at: number, body: ActionBody, by: Action["by"] = "hider") =>
+    step(s, { ...body, at, by, id: `c${String(n++).padStart(4, "0")}` } as Action);
+
+  /** A human-hider game in the seeking phase, with this hand. */
+  function seeking(hand: number[], cfg = config): SimState {
+    const g = game({ ...cfg, hider: "human" });
+    const station = feed.stations.find((x) => x.name === "Bravo")!;
+    g.act(START + 60, { type: "place", who: "hider", pos: station }, "hider");
+    g.act(t1, { type: "lockZone", zone: { station: 1, name: "Bravo", lat: station.lat, lon: station.lon } }, "hider");
+    const s = g.state();
+    s.hider.hand = [...hand];
+    s.deck = s.deck.filter((c) => !hand.includes(c));
+    return s;
+  }
+
+  it("has all 24 home-game curses with printed text and a casting cost", () => {
+    expect(CURSES).toHaveLength(24);
+    for (const c of CURSES) {
+      expect(CARD_TYPES.find((t) => t.key === c.key)?.curse).toBe(c);
+      const txt = curseText(c, "medium");
+      expect(txt.text).not.toMatch(/\{\d\}/);
+      expect(txt.cost.length).toBeGreaterThan(3);
+    }
+    const troll = CURSES.find((c) => c.key === "curse-bridge-troll")!;
+    expect(curseText(troll, "large").cost).toBe("Seekers must be at least 30 miles from you.");
+  });
+
+  it("blocks questions until cleared and allows only one blocking curse", () => {
+    const menu = questionMenu("small", "standard", sets, "station");
+    const zoo = id("curse-zoologist");
+    const car = id("curse-luxury-car");
+    let s = seeking([zoo, car]);
+    let r = run(s, t1 + 10, { type: "play", card: zoo });
+    expect(r.error).toBeNull();
+    s = r.state;
+    const radar = menu.find((m) => m.category === "radar")!;
+    expect(run(s, t1 + 20, { type: "ask", q: radar.make(ORIGIN, { id: "q1" }) }, "seeker").error).toMatch(/Zoologist/);
+    expect(run(s, t1 + 20, { type: "play", card: car }).error).toMatch(/one curse/);
+    s = run(s, t1 + 30, { type: "clearCurse", card: zoo }, "seeker").state;
+    expect(run(s, t1 + 40, { type: "ask", q: radar.make(ORIGIN, { id: "q1" }) }, "seeker").error).toBeNull();
+  });
+
+  it("enforces discard costs", () => {
+    const right = id("curse-right-turn");
+    const a = id("time-1");
+    const b = id("time-1", 1);
+    const s = seeking([right, a, b]);
+    expect(run(s, t1 + 10, { type: "play", card: right }).error).toMatch(/Casting cost/);
+    const r = run(s, t1 + 10, { type: "play", card: right, discard: [a] });
+    expect(r.error).toBeNull();
+    expect(r.state.hider.hand).toEqual([b]);
+    // Right Turn lasts 20 minutes in a small game.
+    expect(activeCurses(r.state, t1 + 10 + 19 * 60)).toHaveLength(1);
+    expect(activeCurses(r.state, t1 + 10 + 20 * 60)).toHaveLength(0);
+  });
+
+  it("checks the seekers' distance for the Bridge Troll", () => {
+    const troll = id("curse-bridge-troll");
+    const s = seeking([troll]);
+    const near = run(s, t1 + 5, { type: "place", who: "seeker", pos: offset(s.hider.pos, 100, 0) }, "seeker").state;
+    expect(run(near, t1 + 10, { type: "play", card: troll }).error).toMatch(/at least 1 miles/);
+    const far = run(s, t1 + 5, { type: "place", who: "seeker", pos: offset(s.hider.pos, 2000, 0) }, "seeker").state;
+    expect(run(far, t1 + 10, { type: "play", card: troll }).error).toBeNull();
+  });
+
+  it("awards curse bonuses once", () => {
+    const egg = id("curse-egg-partner");
+    const x = id("time-1");
+    const y = id("time-2");
+    let s = seeking([egg, x, y], { ...config, size: "medium" });
+    s = run(s, t1 + 10, { type: "play", card: egg, discard: [x, y] }).state;
+    s = run(s, t1 + 20, { type: "curseBonus", card: egg }, "seeker").state;
+    expect(curseBonusMin(s)).toBe(45);
+    expect(run(s, t1 + 30, { type: "curseBonus", card: egg }).error).toMatch(/already/);
+  });
+
+  it("Drained Brain bans three questions in different categories", () => {
+    const menu = questionMenu("small", "standard", sets, "station");
+    const brain = id("curse-drained-brain");
+    const other = id("time-1");
+    const s = seeking([brain, other]);
+    const pick = (cat: string) => menu.find((m) => m.category === cat)!;
+    const ban = ["radar", "thermometer", "photo"].map((c) => ({ template: pick(c).template, category: pick(c).category, label: pick(c).label }));
+    expect(run(s, t1 + 10, { type: "play", card: brain, ban: [ban[0], ban[0], ban[1]] }).error).toMatch(/different/);
+    const r = run(s, t1 + 10, { type: "play", card: brain, ban });
+    expect(r.error).toBeNull();
+    expect(r.state.hider.hand).toEqual([]);
+    expect(run(r.state, t1 + 20, { type: "ask", q: pick("radar").make(ORIGIN, { id: "q1" }) }, "seeker").error).toMatch(/banned/);
+  });
+
+  it("Overflowing Chalice draws one extra card for three answers", () => {
+    const chalice = id("curse-overflowing-chalice");
+    const x = id("time-1");
+    let s = seeking([chalice, x]);
+    s = run(s, t1 + 10, { type: "play", card: chalice, discard: [x] }).state;
+    for (let k = 0; k < 4; k++) {
+      const q = { id: `p${k}`, category: "photo" as const, template: `photo:x${k}`, label: "Photo", photo: "x" };
+      s = run(s, t1 + 100 + k * 10, { type: "ask", q }, "seeker").state;
+      s = run(s, t1 + 101 + k * 10, { type: "answer", qid: q.id, answer: null }).state;
+      const d = s.hider.pendingDraws[0];
+      expect(d.cards).toHaveLength(k < 3 ? 2 : 1);
+      s = run(s, t1 + 102 + k * 10, { type: "keep", cards: [d.cards[0]] }).state;
+    }
+  });
+
+  it("Impressionable Consumer makes the next question free", () => {
+    const ad = id("curse-impressionable-consumer");
+    let s = seeking([ad]);
+    s = run(s, t1 + 10, { type: "play", card: ad }).state;
+    s = run(s, t1 + 20, { type: "clearCurse", card: ad }, "seeker").state;
+    const q = { id: "p1", category: "photo" as const, template: "photo:x", label: "Photo", photo: "x" };
+    s = run(s, t1 + 30, { type: "ask", q }, "seeker").state;
+    s = run(s, t1 + 40, { type: "answer", qid: "p1", answer: null }).state;
+    expect(s.hider.pendingDraws).toHaveLength(0);
+  });
+
+  it("Impressionable Consumer skips a question already pending when cast", () => {
+    const ad = id("curse-impressionable-consumer");
+    let s = seeking([ad]);
+    const q0 = { id: "p0", category: "photo" as const, template: "photo:a", label: "Photo", photo: "x" };
+    s = run(s, t1 + 5, { type: "ask", q: q0 }, "seeker").state;
+    s = run(s, t1 + 10, { type: "play", card: ad }).state;
+    s = run(s, t1 + 15, { type: "answer", qid: "p0", answer: null }).state;
+    expect(s.hider.pendingDraws).toHaveLength(1);
+  });
+
+  it("Move freezes the seekers for its full time", () => {
+    const move = id(POWERUPS.move);
+    let s = seeking([move]);
+    const tm = t1 + 600;
+    s = run(s, tm, { type: "play", card: move }).state;
+    expect(phase(s, tm + 60)).toBe("moving");
+    const z = { station: 0, name: "Alpha", lat: ORIGIN.lat, lon: ORIGIN.lon };
+    s = run(s, tm + 120, { type: "moveDone", zone: z }).state;
+    // Settled after 2 minutes, but a small-game Move lasts 10.
+    expect(phase(s, tm + 9 * 60)).toBe("moving");
+    expect(phase(s, tm + 10 * 60)).toBe("seeking");
+    expect(hiddenSeconds(s, tm + 5 * 60)).toBe(600);
+    expect(hiddenSeconds(s, tm + 15 * 60)).toBe(600 + 5 * 60);
+  });
+
+  it("Spotty Memory disables a rolled category and rerolls after each question", () => {
+    const spotty = id("curse-spotty-memory");
+    const tb = id("time-1");
+    let s = seeking([spotty, tb]);
+    s = run(s, t1 + 10, { type: "play", card: spotty, discard: [tb] }).state;
+    const c = activeCurses(s, t1 + 10)[0];
+    expect(["matching", "measuring", "radar", "thermometer", "photo"]).toContain(c.disabled);
   });
 });

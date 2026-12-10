@@ -131,8 +131,12 @@ game clock you can pause, speed up (up to 60x) or skip forward.
 * **Rules:** one question at a time, each asked once, answer deadlines,
   draw and keep per question, a 6-card hand, time bonuses that count only
   when still in hand, Veto, Randomize, Discard/Draw, Draw 1 Expand 1,
-  Duplicate and Move. Curses are physical challenges, so casting one shows
-  its effect to the seekers and they mark it cleared. The endgame starts
+  Duplicate and Move. All 24 curses carry their real card text,
+  casting cost and per-size numbers: the simulator enforces discard and
+  dice costs, blocks questions or transit until the seekers mark a curse
+  cleared, runs timed curses, Drained Brain bans, Spotty Memory rolls and
+  the Overflowing Chalice, and adds curse bonuses (egg cracked, lemon
+  dropped) to the hider's time. The endgame starts
   when the seekers are in the zone and off transit; you find the hider by
   getting within 30 m.
 * **Game codes:** "Copy game code" snapshots the whole game as text to

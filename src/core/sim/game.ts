@@ -1,5 +1,5 @@
 import type { GameSize, Ruleset } from "../game";
-import { haversine, type LatLon } from "../geo";
+import { haversine, MILE_M, type LatLon } from "../geo";
 import type { Question } from "../questions";
 import type { WalkOptions } from "../router";
 import {
@@ -7,11 +7,13 @@ import {
   CARD_BY_KEY,
   drawRule,
   fullDeck,
+  MOVE_MIN,
   POWERUPS,
   rng,
   shuffle,
   type Category,
 } from "./cards";
+import { CURSE_BY_KEY, curseText, sized, spottyCategories, type CurseInfo } from "./curses";
 import { tripPosition, type Trip } from "./travel";
 
 /**
@@ -94,8 +96,10 @@ export type ActionBody =
   | { type: "randomize"; qid: string; card: number; replacement: AskedQuestion }
   | { type: "keep"; cards: number[] }
   | { type: "discard"; cards: number[] }
-  | { type: "play"; card: number; as?: number; discard?: number[] }
+  | { type: "play"; card: number; as?: number; discard?: number[]; ban?: { template: string; category: Category; label: string }[] }
   | { type: "clearCurse"; card: number }
+  /** The hider claims a curse's bonus (egg cracked, lemon dropped...). */
+  | { type: "curseBonus"; card: number }
   | { type: "moveDone"; zone: SimZone }
   | { type: "endgame" }
   | { type: "search"; pos: LatLon };
@@ -130,7 +134,8 @@ export interface SimState {
     maxHand: number;
     /** Draws waiting for the hider to choose what to keep, oldest first. */
     pendingDraws: { cards: number[]; keep: number }[];
-    moving: { since: number } | null;
+    /** A Move in progress: the seekers are frozen from since until until (the card's fixed time). */
+    moving: { since: number; until: number } | null;
     pausedS: number;
   };
   seeker: Traveller;
@@ -139,13 +144,35 @@ export interface SimState {
   reshuffles: number;
   questions: SimQuestion[];
   asked: string[];
-  curses: { card: number; castAt: number; clearedAt?: number }[];
+  curses: CastCurse[];
+  /** Questions banned by the Curse of the Drained Brain. */
+  banned: { template: string; label: string }[];
+  /** The next question asked at or after this time earns the hider nothing (Impressionable Consumer). */
+  freeFrom: number | null;
   endgameAt?: number;
   foundAt?: number;
   searches: { at: number; pos: LatLon; distM: number }[];
   log: LogEntry[];
   /** Actions the rules did not allow, with the reason (for debugging). */
   rejected: { id: string; reason: string }[];
+}
+
+export interface CastCurse {
+  card: number;
+  /** The curse played (a Duplicate copies another card's curse). */
+  key: string;
+  castAt: number;
+  clearedAt?: number;
+  /** Timed curses end on their own. */
+  endsAt?: number;
+  /** Answers left for the Overflowing Chalice. */
+  answersLeft?: number;
+  /** Category disabled now (Spotty Memory). */
+  disabled?: string;
+  /** How many times Spotty Memory has rolled. */
+  rolls?: number;
+  /** Bonus minutes already awarded to the hider. */
+  bonusMin?: number;
 }
 
 /** Only https: links, and https: or data:image/ images, come out of shared games. */
@@ -202,6 +229,8 @@ export function initialState(config: SimConfig, realNow = 0): SimState {
     questions: [],
     asked: [],
     curses: [],
+    banned: [],
+    freeFrom: null,
     searches: [],
     log: [],
     rejected: [],
@@ -226,7 +255,8 @@ export type Phase = "hiding" | "seeking" | "moving" | "endgame" | "found";
 export function phase(s: SimState, t: number): Phase {
   if (s.foundAt !== undefined) return "found";
   if (s.endgameAt !== undefined) return "endgame";
-  if (s.hider.moving) return "moving";
+  // The Move lasts its full time; past it, only until the hider has a zone again.
+  if (s.hider.moving && (t < s.hider.moving.until || !s.hider.zone)) return "moving";
   if (!s.hider.zone || t < hideEnd(s.config)) return "hiding";
   return "seeking";
 }
@@ -238,8 +268,61 @@ export function openQuestion(s: SimState): SimQuestion | undefined {
   return s.questions.find((q) => q.status === "pending" || q.status === "travelling");
 }
 
-export function activeCurses(s: SimState) {
-  return s.curses.filter((c) => c.clearedAt === undefined);
+export const curseOf = (c: CastCurse) => CURSE_BY_KEY.get(c.key)!;
+
+/** Curses still in force at time t (all uncleared ones if t is left out). */
+export function activeCurses(s: SimState, t?: number) {
+  return s.curses.filter(
+    (c) =>
+      c.clearedAt === undefined &&
+      (t === undefined || c.endsAt === undefined || t < c.endsAt) &&
+      (c.answersLeft === undefined || c.answersLeft > 0),
+  );
+}
+
+/** The active curse that stops the seekers asking (or riding), if any. */
+export function blockingCurse(s: SimState, t: number, what: "questions" | "transit"): CastCurse | undefined {
+  return activeCurses(s, t).find((c) => curseOf(c).blocks[what]);
+}
+
+/** Matching covers the transit line question, as in the home game. */
+const curseCategory = (c: string) => (c === "transit-line" ? "matching" : c);
+
+/** Why the seekers can't ask this question now because of a curse, or null. */
+export function curseBlocksQuestion(s: SimState, t: number, q: { template: string; category: Category }): string | null {
+  const b = blockingCurse(s, t, "questions");
+  if (b) return `${curseOf(b).name} is active: do it, then mark it cleared, before asking.`;
+  if (s.banned.some((x) => x.template === q.template)) return "That question is banned by the Curse of the Drained Brain.";
+  for (const c of activeCurses(s, t)) {
+    if (c.disabled && curseCategory(q.category) === c.disabled)
+      return `Curse of Spotty Memory: ${c.disabled} questions are disabled until the next question.`;
+    if (c.key === "curse-urban-explorer" && positionOf(s, "seeker", t).riding)
+      return "Curse of the Urban Explorer: no questions on transit or in a station (platforms and station buildings too).";
+  }
+  return null;
+}
+
+/** Extra minutes from curse bonuses (egg cracked, lemon dropped...). */
+export function curseBonusMin(s: SimState): number {
+  return s.curses.reduce((a, c) => a + (c.bonusMin ?? 0), 0);
+}
+
+/** Die roll for a curse's casting cost or Spotty Memory, seeded so replays agree. */
+function curseRoll(s: SimState, card: number, n: number): number {
+  return 1 + Math.floor(rng(s.config.seed ^ (card * 2654435761) ^ (n * 40503))() * 6);
+}
+
+function rollSpotty(s: SimState, c: CastCurse) {
+  const cats = spottyCategories(s.config.ruleset, s.config.size);
+  // Roll a d6, rerolling numbers with no category (a six in small games).
+  for (;;) {
+    c.rolls = (c.rolls ?? 0) + 1;
+    const r = curseRoll(s, c.card, c.rolls);
+    if (r <= cats.length) {
+      c.disabled = cats[r - 1];
+      return;
+    }
+  }
 }
 
 /** Time bonus in minutes from the hider's hand (a Duplicate doubles the biggest). */
@@ -258,14 +341,16 @@ export function timeBonusMin(s: SimState): number {
 /** Seconds the hider stayed hidden (excluding Move pauses), at time t or when found. */
 export function hiddenSeconds(s: SimState, t: number): number {
   const end = s.foundAt ?? t;
-  return Math.max(0, end - hideEnd(s.config) - s.hider.pausedS - (s.hider.moving ? end - s.hider.moving.since : 0));
+  // pausedS already holds each Move's full time; take back the part still to come.
+  const ahead = s.hider.moving ? Math.max(0, s.hider.moving.until - Math.max(end, s.hider.moving.since)) : 0;
+  return Math.max(0, end - hideEnd(s.config) - s.hider.pausedS + ahead);
 }
 
 // ------------------------------------------------------------------ reducer
 
 class Reject extends Error {}
-const must = (cond: unknown, reason: string) => {
-  if (!cond) throw new Reject(reason);
+const must = (cond: unknown, reason: string | null | undefined) => {
+  if (!cond) throw new Reject(reason ?? "Not allowed");
 };
 
 function draw(s: SimState, n: number): number[] {
@@ -307,6 +392,88 @@ function addQuestion(s: SimState, q: AskedQuestion, at: number) {
   });
 }
 
+function castCurse(
+  s: SimState,
+  a: Extract<ActionBody, { type: "play" }>,
+  info: CurseInfo,
+  others: number[],
+  t: number,
+  ph: Phase,
+  log: (text: string, visible?: LogEntry["visible"]) => void,
+) {
+  must(ph === "seeking" || ph === "endgame", "Curses are cast once the seekers are seeking");
+  must(!(info.notInEndgame && ph === "endgame"), `${info.name} can't be cast in the endgame`);
+  const blocker = info.blocks.questions ? blockingCurse(s, t, "questions") : undefined;
+  const tBlocker = info.blocks.transit ? blockingCurse(s, t, "transit") : undefined;
+  const b = blocker ?? tBlocker;
+  must(!b, b && `Only one curse can stop the seekers at a time: wait until ${curseOf(b).name} is cleared`);
+  // Casting cost.
+  const cost = info.cost;
+  let paid: number[] = [];
+  const pick = (n: number, ok: (id: number) => boolean, what: string) => {
+    const d = a.discard ?? [];
+    must(d.length === n && d.every((c) => others.includes(c) && ok(c)), `Casting cost: tick ${what} to discard`);
+    paid = d;
+  };
+  switch (cost.kind) {
+    case "discard":
+      pick(cost.n, () => true, cost.n === 1 ? "one other card" : `${cost.n} other cards`);
+      break;
+    case "discardPowerup":
+      pick(1, (c) => cardType(c).kind === "powerup", "a power-up");
+      break;
+    case "discardTimeBonus":
+      pick(1, (c) => cardType(c).kind === "time", "a time bonus");
+      break;
+    case "discardHand":
+      paid = others;
+      break;
+    case "seekersAway": {
+      const miles = sized(cost.miles, s.config.size);
+      const d = haversine(positionOf(s, "seeker", t).pos, positionOf(s, "hider", t).pos);
+      must(d >= miles * MILE_M, `Casting cost: the seekers must be at least ${miles} miles away (they are ${(d / MILE_M).toFixed(1)})`);
+      break;
+    }
+    default:
+      break;
+  }
+  if (info.key === "curse-drained-brain") {
+    const ban = a.ban ?? [];
+    must(ban.length === 3, "Choose three questions to ban");
+    must(new Set(ban.map((q) => curseCategory(q.category))).size === 3, "The three questions must be in different categories");
+    const open = openQuestion(s);
+    must(!ban.some((q) => q.template === open?.template), "You can't ban the question just asked");
+  }
+  // A Duplicate stands in for the curse it copies; the copied card stays in hand.
+  removeFromHand(s, [a.card, ...paid]);
+  s.discardPile.push(...paid);
+  if (paid.length) log(`Hider discarded ${paid.map(cardName).join(", ")} to cast ${info.name}`, "hider");
+  if (cost.kind === "roll") {
+    const r = curseRoll(s, a.card, 0);
+    if (cost.failOn.includes(r)) {
+      s.discardPile.push(a.card);
+      log(`Hider cast ${info.name} and rolled a ${r}: no effect.`);
+      return;
+    }
+    log(`Hider rolled a ${r} for ${info.name}.`, "hider");
+  }
+  const c: CastCurse = { card: a.card, key: info.key, castAt: t };
+  if (info.duration.kind === "minutes") c.endsAt = t + sized(info.duration.min, s.config.size) * 60;
+  if (info.duration.kind === "answers") c.answersLeft = info.duration.n;
+  s.curses.push(c);
+  const txt = curseText(info, s.config.size);
+  log(`Hider cast ${info.name}: ${txt.text}`);
+  if (cost.kind === "freeQuestion") s.freeFrom = t;
+  if (info.key === "curse-drained-brain") {
+    s.banned.push(...a.ban!.map((q) => ({ template: q.template, label: q.label })));
+    log(`Banned for the rest of the run: ${a.ban!.map((q) => q.label).join(", ")}.`);
+  }
+  if (info.key === "curse-spotty-memory") {
+    rollSpotty(s, c);
+    log(`Curse of Spotty Memory: ${c.disabled} questions are disabled until the next question.`);
+  }
+}
+
 function applyAction(s: SimState, a: Action): void {
   const t = a.at;
   const ph = phase(s, t);
@@ -321,6 +488,8 @@ function applyAction(s: SimState, a: Action): void {
       if (a.who === "seeker") {
         must(t >= hideEnd(s.config), "Seekers wait at the start until the hiding period ends");
         must(ph !== "moving", "Seekers must stay put while the hider moves");
+        const tb = a.type === "travel" && a.trip.legs.some((l) => l.mode === "ride") ? blockingCurse(s, t, "transit") : undefined;
+        must(!tb, tb && `${curseOf(tb).name} is active: no transit until it is cleared.`);
       } else {
         must(ph !== "endgame" && ph !== "found", "The hider can't move in the endgame");
         if (ph === "seeking") {
@@ -353,9 +522,16 @@ function applyAction(s: SimState, a: Action): void {
       must(ph === "seeking" || ph === "endgame", "Questions can be asked once the hiding period is over");
       must(!openQuestion(s), "Wait for the answer to the last question first");
       must(!s.asked.includes(a.q.template), "That question has already been asked");
+      const cursed = curseBlocksQuestion(s, t, a.q);
+      must(!cursed, cursed);
       s.asked.push(a.q.template);
       addQuestion(s, a.q, t);
       log(`Seekers asked: ${a.q.label}`);
+      for (const c of activeCurses(s, t))
+        if (c.disabled) {
+          rollSpotty(s, c);
+          log(`Curse of Spotty Memory: ${c.disabled} questions are now disabled.`);
+        }
       return;
     }
     case "thermometerEnd": {
@@ -379,6 +555,16 @@ function applyAction(s: SimState, a: Action): void {
       q!.photoAnswer = sanitizePhoto(a.photo);
       log(`Hider answered ${q!.label}${q!.category === "photo" ? " with a photo" : `: ${a.answer ?? "not in reach"}`}`);
       const rule = drawRule(s.config.ruleset, q!.category, isPositive(a.answer));
+      if (s.freeFrom !== null && q!.askedAt >= s.freeFrom) {
+        s.freeFrom = null;
+        log("Free question (Curse of the Impressionable Consumer): the hider draws nothing.", "hider");
+        return;
+      }
+      const chalice = activeCurses(s, t).find((c) => c.answersLeft !== undefined);
+      if (chalice) {
+        chalice.answersLeft!--;
+        rule.draw++;
+      }
       const cards = draw(s, rule.draw);
       if (cards.length) s.hider.pendingDraws.push({ cards, keep: Math.min(rule.keep, cards.length) });
       return;
@@ -446,40 +632,50 @@ function applyAction(s: SimState, a: Action): void {
           s.hider.hand.push(...draw(s, 1));
           break;
         case POWERUPS.move: {
-          must(ph === "seeking", "Move can only be played after hiding and before the endgame");
+          must(ph === "seeking" && s.hider.zone, "Move can only be played after hiding and before the endgame");
           const zone = s.hider.zone!;
           s.discardPile.push(...s.hider.hand);
           s.hider.hand = [];
-          s.hider.moving = { since: t };
+          const until = t + sized(MOVE_MIN, s.config.size) * 60;
+          s.hider.moving = { since: t, until };
+          s.hider.pausedS += until - t;
           s.hider.zone = null;
           log(`Hider played Move and is changing zone. Their station was ${zone.name}. Seekers must wait.`);
           return;
         }
         default: {
-          // A curse.
-          removeFromHand(s, [a.card]);
-          s.curses.push({ card: a.card, castAt: t });
-          log(`Hider cast ${effect.name}: ${effect.text}`);
+          castCurse(s, a, effect.curse!, others, t, ph, log);
           return;
         }
       }
       log(`Hider played ${effect.name}`, "hider");
       return;
     }
+    case "curseBonus": {
+      const c = s.curses.find((x) => x.card === a.card);
+      must(c, "That curse wasn't cast");
+      const info = curseOf(c!);
+      must(info.bonus, "That curse has no bonus");
+      must(!c!.bonusMin, "Bonus already awarded");
+      must(ph !== "found", "The round is over");
+      c!.bonusMin = sized(info.bonus!.min, s.config.size);
+      log(`${info.name}: the hider is awarded ${c!.bonusMin} minutes (${info.bonus!.when}).`);
+      return;
+    }
     case "clearCurse": {
       const c = s.curses.find((x) => x.card === a.card && x.clearedAt === undefined);
       must(c, "No such active curse");
       c!.clearedAt = t;
-      s.discardPile.push(a.card);
-      log(`Seekers cleared ${cardName(a.card)}`);
+      if (!s.discardPile.includes(a.card)) s.discardPile.push(a.card);
+      log(`Seekers cleared ${curseOf(c!).name}`);
       return;
     }
     case "moveDone":
-      must(s.hider.moving, "The hider is not moving");
+      must(s.hider.moving && !s.hider.zone, "The hider is not moving");
       settle(s.hider, t);
       s.hider.trip = null;
-      s.hider.pausedS += t - s.hider.moving!.since;
-      s.hider.moving = null;
+      // The seekers stay frozen for the Move's full time even if the hider settles early.
+      if (t >= s.hider.moving!.until) s.hider.moving = null;
       if (haversine(s.hider.pos, a.zone) > s.config.zoneRadiusM) s.hider.pos = { lat: a.zone.lat, lon: a.zone.lon };
       s.hider.zone = a.zone;
       log(`Hider's new zone is ${a.zone.name}.`, "hider");
