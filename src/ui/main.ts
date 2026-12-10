@@ -2,22 +2,22 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import "./style.css";
 
-import { CandidateGrid, type Zone } from "../core/candidates";
+import { applyQuestion, CandidateGrid, type Zone } from "../core/candidates";
 import { scoreZones, type ZoneDifficulty } from "../core/difficulty";
-import { gtfsFeatureSets, type FeatureSet } from "../core/features";
-import { formatDistance, PRESETS, type GameSize } from "../core/game";
+import { gtfsFeatureSets, isNonBusStation, type FeatureSet } from "../core/features";
+import { effectivePreset, formatDistance, PRESETS, RULESETS, type GameSize, type Ruleset } from "../core/game";
 import { bboxOf, MILE_M, type LatLon } from "../core/geo";
 import {
   buildTimetable,
   formatDuration,
   formatTime,
   loadGtfsZip,
+  mergeFeeds,
   type GtfsFeed,
   type Timetable,
 } from "../core/gtfs";
 import { featureSetsFromGeoJson, fetchPois } from "../core/poi";
 import {
-  compileQuestion,
   describeQuestion,
   MissingFeaturesError,
   type Question,
@@ -42,6 +42,9 @@ interface Settings {
   transferSlackS: number;
   /** How long after the hiding period to compute seeker travel times. */
   seekerHorizonMin: number;
+  /** Which stations can be the centre of a hiding zone. */
+  zoneStations: "all" | "non-bus";
+  ruleset: Ruleset;
 }
 
 const today = new Date();
@@ -57,6 +60,8 @@ const defaults: Settings = {
   maxAccessM: DEFAULT_WALK.maxAccessM,
   transferSlackS: DEFAULT_WALK.transferSlack,
   seekerHorizonMin: 240,
+  zoneStations: "all",
+  ruleset: "standard",
 };
 
 export interface AppState {
@@ -332,20 +337,29 @@ function walkOpts() {
   };
 }
 
-async function loadFeed(name: string, data: Uint8Array, store: boolean) {
-  setStatus(`Reading ${name}...`);
+async function loadFeeds(files: { name: string; data: Uint8Array }[], store: boolean) {
+  const names = files.map((f) => f.name).join(", ");
+  setStatus(`Reading ${names}...`);
   await nextFrame();
   try {
-    const feed = loadGtfsZip(data);
+    const feeds = files.map((f) => {
+      try {
+        return loadGtfsZip(f.data);
+      } catch (e) {
+        throw new Error(`${f.name}: ${(e as Error).message}`);
+      }
+    });
+    const feed = mergeFeeds(feeds);
     state.feed = feed;
-    state.feedName = name;
+    state.feedName = names;
     state.tt = null;
+    for (const key of ["station", "rail-station"]) state.sets.delete(key);
     for (const s of gtfsFeatureSets(feed)) state.sets.set(s.key, s);
-    if (store) await saveFile("gtfs", { name, data });
+    if (store) await saveFile("gtfs", { name: names, files });
     const range = feed.dateRange
       ? ` Services run ${fmtDate(feed.dateRange[0])} to ${fmtDate(feed.dateRange[1])}.`
       : "";
-    setStatus(`Loaded ${name}: ${feed.stations.length} stations, ${feed.routes.length} routes.${range}`);
+    setStatus(`Loaded ${names}: ${feed.stations.length} stations, ${feed.routes.length} routes.${range}`);
     const bb = bboxOf(feed.stations);
     if (Number.isFinite(bb.minLat) && !state.settings.origin) {
       map.fitBounds([
@@ -354,7 +368,7 @@ async function loadFeed(name: string, data: Uint8Array, store: boolean) {
       ]);
     }
   } catch (e) {
-    setStatus(`Could not read ${name}: ${(e as Error).message}`, true);
+    setStatus(`Could not read ${(e as Error).message}`, true);
   }
   render();
 }
@@ -378,7 +392,10 @@ async function calculate() {
   const hideEnd = t0 + s.hidingMin * 60;
   const r = reach(state.tt, s.origin, t0, hideEnd, walkOpts());
   state.result = r;
-  state.zones = reachableStations(r).map(({ station, arrival }) => {
+  const eligible = (st: number) => s.zoneStations === "all" || isNonBusStation(state.feed!, st);
+  state.zones = reachableStations(r)
+    .filter(({ station }) => eligible(station))
+    .map(({ station, arrival }) => {
     const st = state.feed!.stations[station];
     return { station, name: st.name, lat: st.lat, lon: st.lon, radiusM: s.zoneRadiusM, arrival };
   });
@@ -395,6 +412,15 @@ async function calculate() {
   applyQuestions();
   persist();
   render();
+  if (!state.zones.length) {
+    setStatus(
+      s.zoneStations === "non-bus"
+        ? "No rail, metro, tram or ferry stations are reachable. Load a rail feed, or allow any stop."
+        : "Nothing is reachable. Check the date, time and start point.",
+      true,
+    );
+    return;
+  }
   setStatus(`${state.zones.length} hiding zones reachable by ${formatTime(hideEnd)}. Scoring them...`);
   await nextFrame();
   scoreDifficulty();
@@ -403,7 +429,12 @@ async function calculate() {
 function scoreDifficulty() {
   if (!state.zones.length || !state.settings.origin) return;
   const t = performance.now();
-  state.difficulty = scoreZones(state.zones, state.settings.origin, PRESETS[state.settings.size], state.sets);
+  state.difficulty = scoreZones(
+    state.zones,
+    state.settings.origin,
+    effectivePreset(state.settings.size, state.settings.ruleset),
+    state.sets,
+  );
   setStatus(
     `${state.zones.length} hiding zones reachable. Difficulty scored in ${Math.round(performance.now() - t)} ms.`,
   );
@@ -417,7 +448,7 @@ function applyQuestions() {
   g.reset();
   state.questions.forEach((q, i) => {
     try {
-      g.apply(compileQuestion(q, state.sets));
+      applyQuestion(g, q, state.sets);
     } catch (e) {
       state.questionErrors.set(
         i,
@@ -430,16 +461,22 @@ function applyQuestions() {
 }
 
 async function loadPlaces() {
-  const pts: LatLon[] = state.zones.length ? state.zones : state.feed?.stations ?? [];
+  const pts: LatLon[] = state.zones.length ? state.zones : (state.feed?.stations ?? []);
   if (!pts.length) return setStatus("Calculate reachable zones first", true);
-  const pad = state.settings.size === "large" ? 15 * MILE_M : 3 * MILE_M;
-  const bb = bboxOf(pts, pad);
-  setStatus("Fetching places from OpenStreetMap (this can take a minute)...");
+  const large = state.settings.size === "large";
   try {
-    const sets = await fetchPois(bb);
+    const { sets, failed } = await fetchPois(pts, {
+      padM: large ? 15 * MILE_M : 3 * MILE_M,
+      sparsePadM: large ? 60 * MILE_M : 40 * MILE_M,
+      onProgress: (done, total) => setStatus(`Fetching places from OpenStreetMap (${done + 1} of ${total})...`),
+    });
     for (const s of sets) state.sets.set(s.key, s);
     const n = sets.reduce((a, s) => a + s.features.length, 0);
-    setStatus(`Loaded ${n} places.`);
+    setStatus(
+      `Loaded ${n} places.` +
+        (failed.length ? ` Could not fetch: ${failed.map((f) => f.key).join(", ")} (try again later).` : ""),
+      failed.length > 0,
+    );
     applyQuestions();
     scoreDifficulty();
   } catch (e) {
@@ -505,11 +542,15 @@ function setupSection(): HTMLElement {
     el("input", {
       type: "file",
       accept: ".zip",
+      multiple: true,
       onchange: async (e: Event) => {
-        const f = (e.target as HTMLInputElement).files?.[0];
-        if (f) await loadFeed(f.name, new Uint8Array(await f.arrayBuffer()), true);
+        const list = [...((e.target as HTMLInputElement).files ?? [])];
+        if (!list.length) return;
+        const files = await Promise.all(list.map(async (f) => ({ name: f.name, data: new Uint8Array(await f.arrayBuffer()) })));
+        await loadFeeds(files, true);
       },
     }),
+    el("div", { class: "muted" }, "You can pick several zips, such as a bus feed and a rail feed. Big national feeds: trim them first (see the README)."),
     state.feed ? el("div", { class: "muted" }, `Using ${state.feedName}`) : null,
 
     el("h2", {}, "2. Game"),
@@ -531,6 +572,23 @@ function setupSection(): HTMLElement {
         options(
           Object.values(PRESETS).map((p) => ({ value: p.size, label: p.label })),
           s.size,
+        ),
+      ),
+    ),
+    field(
+      "Rules",
+      el(
+        "select",
+        {
+          onchange: (e: Event) => {
+            update({ ruleset: (e.target as HTMLSelectElement).value as Ruleset });
+            scoreDifficulty();
+            render();
+          },
+        },
+        options(
+          Object.values(RULESETS).map((r) => ({ value: r.key, label: r.label })),
+          s.ruleset,
         ),
       ),
     ),
@@ -559,6 +617,20 @@ function setupSection(): HTMLElement {
       { class: "row" },
       field("Hiding period (min)", num(s.hidingMin, (v) => update({ hidingMin: v }))),
       field("Zone radius (m)", num(Math.round(s.zoneRadiusM), (v) => update({ zoneRadiusM: v }))),
+    ),
+    field(
+      "Hiding zones can be at",
+      el(
+        "select",
+        { onchange: (e: Event) => update({ zoneStations: (e.target as HTMLSelectElement).value as Settings["zoneStations"] }) },
+        options(
+          [
+            { value: "all", label: "Any stop or station" },
+            { value: "non-bus", label: "Rail, metro, tram and ferry stations only" },
+          ],
+          s.zoneStations,
+        ),
+      ),
     ),
     el(
       "div",
@@ -802,6 +874,11 @@ function seekerSection(): HTMLElement {
       }
       render();
     }, helpers),
+    el(
+      "div",
+      { class: "muted" },
+      `Not modelled yet (ask them, but they won't shrink the map): ${RULESETS[state.settings.ruleset].notSupported.join(", ")}.`,
+    ),
     el("h2", {}, `Questions asked (${state.questions.length})`),
     state.questions.length
       ? el(
@@ -903,7 +980,7 @@ render();
 
 // Reload the last timetable so a page refresh mid-game keeps working.
 loadFile("gtfs").then(async (f) => {
-  if (!f) return;
-  await loadFeed(f.name, f.data, false);
+  if (!f?.files?.length) return;
+  await loadFeeds(f.files, false);
   if (state.settings.origin) await calculate();
 });

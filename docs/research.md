@@ -55,15 +55,35 @@ metro lines, zoos, aquariums, amusement parks (15 mi, large only).
 
 ### Hide + Seek: Italy (season 20, "Expert Mode")
 
-Premiered in cinemas on 5 December 2026 and is now airing on Nebula. It is a
+Premiered in cinemas on 5 December 2026 and is now airing on Nebula: a
 six-day game across Italy. Nebula says Expert Mode "removes the game's most
 powerful questions" and adds "new mechanics that punish seekers for making
-mistakes". The exact list of removed questions was not published in any
-source I could reach, and viewers' early impressions are that it heavily
-favours the hider. **Design implication:** the question set must be
-configurable per game, rather than hard-coded, so an Expert Mode preset can
-be added once the rules are known (for example from the episodes or an
-updated rulebook).
+mistakes".
+
+The question menu shown on screen (screenshot from Ben):
+
+| Category | Options | Hider draws |
+|---|---|---|
+| Matching | 21 subjects (below) | yes: 2 keep 1, no: 4 keep 2 |
+| Radar | ¼, 5, 10, 25, 50 mi | as above |
+| Thermometer | 25 mi, 50 mi | as above |
+| Weather (new) | 5 icons: temperature, rain, humidity, fan or wind turbine, wind | 2 keep 1 |
+| Photo | 21 icons | 1 keep 1 |
+
+Measuring and tentacles are gone. The matching icons read as: admin
+divisions 1 to 4, a fifth admin-division icon with a pin, island or beach,
+body of water, a roundel (likely metro or transit line), cinema, museum,
+station name length, airport, a sphere (unclear: possibly stadium or
+globe), zoo, library, a city or buildings icon with a pin, a leaf (likely
+nature reserve or forest), train (likely transit line or rail station),
+park, golf course and hospital. Icon meanings are my reading of the image,
+not confirmed rules.
+
+The tool's **Expert Mode** ruleset uses the radar and thermometer options
+above, offers only matching, radar, thermometer and transit line questions,
+and leaves measuring and tentacles out of the difficulty simulation.
+Weather, photo, admin division, coast and water questions are listed as
+not modelled yet.
 
 ### Existing community tools
 

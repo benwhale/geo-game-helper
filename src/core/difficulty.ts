@@ -2,7 +2,7 @@ import type { Zone } from "./candidates";
 import type { FeatureSet } from "./features";
 import { formatDistance, type GamePreset } from "./game";
 import { haversine, offset, type LatLon } from "./geo";
-import { compileQuestion, type Question } from "./questions";
+import { compileQuestion, compileZoneQuestion, isZoneQuestion, type Question } from "./questions";
 
 export interface ZoneDifficulty {
   /** Questions a greedy seeker needs before this zone is the only one left. */
@@ -13,7 +13,7 @@ export interface ZoneDifficulty {
   path: string[];
 }
 
-type Classifier = (p: LatLon) => string;
+type Classifier = (z: Zone) => string;
 
 interface Candidate {
   template: string;
@@ -22,6 +22,10 @@ interface Candidate {
 }
 
 function binary(q: Question, sets: Map<string, FeatureSet>): Classifier {
+  if (isZoneQuestion(q)) {
+    const zp = compileZoneQuestion(q, sets);
+    return (z) => (zp(z.station) ? "1" : "0");
+  }
   const pred = compileQuestion(q, sets);
   return (p) => (pred(p) ? "1" : "0");
 }
@@ -29,10 +33,11 @@ function binary(q: Question, sets: Map<string, FeatureSet>): Classifier {
 /** All questions the simulated seeker could ask from a position. */
 function questionPool(
   pos: LatLon,
-  preset: GamePreset,
+  preset: GamePreset & { types?: string[] },
   sets: Map<string, FeatureSet>,
   used: Set<string>,
 ): Candidate[] {
+  const allows = (t: string) => !preset.types || preset.types.includes(t);
   const out: Candidate[] = [];
   const add = (template: string, label: string, make: () => Classifier) => {
     if (!used.has(template)) out.push({ template, label, classify: make() });
@@ -56,16 +61,16 @@ function questionPool(
   }
   for (const [key, set] of sets) {
     if (set.features.length === 0) continue;
-    if (set.measuring)
+    if (set.measuring && allows("measuring"))
       add(`measuring:${key}`, `Measuring: ${set.label}`, () =>
       binary({ type: "measuring", seeker: pos, subject: key, answer: "closer" }, sets),
     );
-    if (set.matching)
+    if (set.matching && allows("matching"))
       add(`matching:${key}`, `Matching: ${set.label}`, () =>
       binary({ type: "matching", seeker: pos, subject: key, answer: "yes" }, sets),
     );
   }
-  if (sets.get("station")?.features.length) {
+  if (sets.get("station")?.features.length && allows("matching")) {
     add("matching:name-length", "Matching station name length", () =>
       binary(
         { type: "matching", seeker: pos, subject: "station", compare: "name-length", answer: "yes" },
@@ -77,10 +82,10 @@ function questionPool(
     const set = sets.get(t.subject);
     if (!set || set.features.length === 0) continue;
     add(`tentacles:${t.subject}`, `Tentacles: ${set.label}`, () => {
-      const allowed = new Set(set.index.within(pos, t.radiusM));
+      const inReach = set.index.within(pos, t.radiusM);
       return (p) => {
-        if (haversine(p, pos) > t.radiusM || allowed.size === 0) return "-";
-        return String(set.index.nearest(p, (i) => allowed.has(i)).index);
+        if (haversine(p, pos) > t.radiusM || inReach.length === 0) return "-";
+        return String(set.index.nearestAmong(p, inReach).index);
       };
     });
   }
@@ -116,7 +121,7 @@ function entropy(groups: Map<string, number[]>, n: number): number {
 export function scoreZones(
   zones: Zone[],
   seekerStart: LatLon,
-  preset: GamePreset,
+  preset: GamePreset & { types?: string[] },
   sets: Map<string, FeatureSet>,
   opts: { maxDepth?: number } = {},
 ): ZoneDifficulty[] {

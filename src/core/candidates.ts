@@ -1,5 +1,6 @@
 import { LocalProjection, type LatLon } from "./geo";
-import type { Predicate } from "./questions";
+import { compileQuestion, compileZoneQuestion, isZoneQuestion, type Predicate, type Question } from "./questions";
+import type { FeatureSet } from "./features";
 
 export interface Zone extends LatLon {
   /** Station index in the GTFS feed. */
@@ -22,6 +23,8 @@ export class CandidateGrid {
   readonly alive: Uint8Array;
   /** Cell indices per zone. */
   readonly zoneCells: Int32Array[];
+  /** 1 while the zone has not been ruled out by a zone-level question. */
+  readonly zoneAlive: Uint8Array;
 
   constructor(
     readonly zones: Zone[],
@@ -44,16 +47,21 @@ export class CandidateGrid {
       const zx = proj.x(z.lon);
       const zy = proj.y(z.lat);
       const r = z.radiusM;
+      // Grid columns are fixed in longitude, so away from refLat a zone's
+      // circle spans a different number of them: measure at the zone itself.
+      const kxZone = proj.ky * Math.cos((z.lat * Math.PI) / 180);
+      const rx = (r * proj.kx) / kxZone;
       const cells: number[] = [];
-      const x0 = Math.floor((zx - r) / cellM);
-      const x1 = Math.floor((zx + r) / cellM);
+      const x0 = Math.floor((zx - rx) / cellM);
+      const x1 = Math.floor((zx + rx) / cellM);
       const y0 = Math.floor((zy - r) / cellM);
       const y1 = Math.floor((zy + r) / cellM);
       for (let gx = x0; gx <= x1; gx++) {
         for (let gy = y0; gy <= y1; gy++) {
           const cx = (gx + 0.5) * cellM;
           const cy = (gy + 0.5) * cellM;
-          if ((cx - zx) ** 2 + (cy - zy) ** 2 > r * r) continue;
+          const dE = ((cx - zx) / proj.kx) * kxZone;
+          if (dE * dE + (cy - zy) ** 2 > r * r) continue;
           const key = gx * KEY + gy;
           let i = cellIdx.get(key);
           if (i === undefined) {
@@ -84,6 +92,7 @@ export class CandidateGrid {
     this.lat = Float64Array.from(lats);
     this.lon = Float64Array.from(lons);
     this.alive = new Uint8Array(lats.length).fill(1);
+    this.zoneAlive = new Uint8Array(zones.length).fill(1);
   }
 
   get size(): number {
@@ -92,6 +101,29 @@ export class CandidateGrid {
 
   reset(): void {
     this.alive.fill(1);
+    this.zoneAlive.fill(1);
+  }
+
+  /**
+   * Rule out whole zones that fail a zone predicate, then kill cells no
+   * longer covered by any live zone. Returns zones removed.
+   */
+  applyZones(pred: (zone: Zone) => boolean): number {
+    let removed = 0;
+    this.zones.forEach((z, i) => {
+      if (this.zoneAlive[i] && !pred(z)) {
+        this.zoneAlive[i] = 0;
+        removed++;
+      }
+    });
+    if (removed) {
+      const covered = new Uint8Array(this.size);
+      this.zoneCells.forEach((cells, i) => {
+        if (this.zoneAlive[i]) for (const c of cells) covered[c] = 1;
+      });
+      for (let i = 0; i < this.size; i++) if (!covered[i]) this.alive[i] = 0;
+    }
+    return removed;
   }
 
   /** Kill every cell that fails the predicate. Returns cells removed. */
@@ -118,7 +150,8 @@ export class CandidateGrid {
 
   /** Fraction of each zone's cells still alive. */
   zoneAliveFraction(): Float64Array {
-    return Float64Array.from(this.zoneCells, (cells) => {
+    return Float64Array.from(this.zoneCells, (cells, i) => {
+      if (!this.zoneAlive[i]) return 0;
       let a = 0;
       for (const c of cells) a += this.alive[c];
       return cells.length ? a / cells.length : 0;
@@ -128,5 +161,15 @@ export class CandidateGrid {
   /** Approximate surviving area in km². */
   aliveAreaKm2(): number {
     return (this.aliveCount() * this.cellM * this.cellM) / 1e6;
+  }
+}
+
+/** Apply one answered question to a grid, at zone or cell level as the rules require. */
+export function applyQuestion(grid: CandidateGrid, q: Question, sets: Map<string, FeatureSet>): void {
+  if (isZoneQuestion(q)) {
+    const pred = compileZoneQuestion(q, sets);
+    grid.applyZones((z) => pred(z.station));
+  } else {
+    grid.apply(compileQuestion(q, sets));
   }
 }

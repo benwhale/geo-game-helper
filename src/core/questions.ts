@@ -1,5 +1,5 @@
 import type { FeatureSet } from "./features";
-import { haversine, LocalProjection, type LatLon } from "./geo";
+import { haversine, type LatLon } from "./geo";
 
 /**
  * A question as asked by the seekers, together with the hider's answer.
@@ -53,6 +53,31 @@ export function stationNameLength(name: string): number {
   return [...name.trim()].length;
 }
 
+/**
+ * Station name length and transit line questions are about the hider's
+ * own station (the centre of their hiding zone), so they rule out whole
+ * zones rather than areas.
+ */
+export function isZoneQuestion(q: Question): boolean {
+  return q.type === "transit-line" || (q.type === "matching" && q.compare === "name-length");
+}
+
+/** Predicate on a station index (into the "station" feature set). */
+export function compileZoneQuestion(q: Question, sets: Map<string, FeatureSet>): (station: number) => boolean {
+  const set = sets.get("station");
+  if (!set || set.features.length === 0) throw new MissingFeaturesError("station");
+  if (q.type === "transit-line") {
+    const yes = q.answer === "yes";
+    return (st) => (set.features[st]?.routes ?? []).includes(q.route) === yes;
+  }
+  if (q.type === "matching" && q.compare === "name-length") {
+    const seekerKey = nearestKey(set, q.seeker, "name-length");
+    const same = q.answer === "yes";
+    return (st) => (stationNameLength(set.features[st]?.name ?? "") === seekerKey) === same;
+  }
+  throw new Error(`${q.type} is not a zone question`);
+}
+
 export function compileQuestion(q: Question, sets: Map<string, FeatureSet>): Predicate {
   const need = (key: string) => {
     const s = sets.get(key);
@@ -66,11 +91,8 @@ export function compileQuestion(q: Question, sets: Map<string, FeatureSet>): Pre
     }
     case "thermometer": {
       // Hotter means the hider is closer to the new position than the old one.
-      const proj = new LocalProjection((q.from.lat + q.to.lat) / 2);
       const hotter = q.answer === "hotter";
-      return (p) =>
-        proj.dist2(p.lat, p.lon, q.to.lat, q.to.lon) < proj.dist2(p.lat, p.lon, q.from.lat, q.from.lon) ===
-        hotter;
+      return (p) => haversine(p, q.to) < haversine(p, q.from) === hotter;
     }
     case "measuring": {
       const set = need(q.subject);
@@ -88,12 +110,13 @@ export function compileQuestion(q: Question, sets: Map<string, FeatureSet>): Pre
     case "tentacles": {
       const set = need(q.subject);
       const inReach = set.index.within(q.seeker, q.radiusM);
-      if (q.answer === null) return (p) => haversine(p, q.seeker) > q.radiusM;
+      // With nothing in reach the hider answers "not in reach" from anywhere.
+      if (q.answer === null)
+        return inReach.length === 0 ? () => true : (p) => haversine(p, q.seeker) > q.radiusM;
       const named = set.features.findIndex((f) => f.id === q.answer);
-      const allowed = new Set(inReach);
       return (p) => {
         if (haversine(p, q.seeker) > q.radiusM) return false;
-        return set.index.nearest(p, (i) => allowed.has(i)).index === named;
+        return set.index.nearestAmong(p, inReach).index === named;
       };
     }
     case "transit-line": {
@@ -149,15 +172,23 @@ const NEGATIVE: Record<Exclude<Question["type"], "tentacles">, string> = {
  * Work out the true answer for a hider standing at a point. Useful for the
  * hider, and for checking answers. The question's own answer is ignored.
  */
-export function answerFor(q: Question, hider: LatLon, sets: Map<string, FeatureSet>): Question["answer"] {
+export function answerFor(
+  q: Question,
+  hider: LatLon,
+  sets: Map<string, FeatureSet>,
+  hiderStation?: number,
+): Question["answer"] {
   if (q.type === "tentacles") {
     const set = sets.get(q.subject);
     if (!set || haversine(hider, q.seeker) > q.radiusM) return null;
-    const allowed = new Set(set.index.within(q.seeker, q.radiusM));
-    if (allowed.size === 0) return null;
-    return set.features[set.index.nearest(hider, (i) => allowed.has(i)).index].id;
+    const inReach = set.index.within(q.seeker, q.radiusM);
+    if (inReach.length === 0) return null;
+    return set.features[set.index.nearestAmong(hider, inReach).index].id;
   }
   const positive = { ...q, answer: POSITIVE[q.type] } as Question;
+  if (hiderStation !== undefined && isZoneQuestion(q)) {
+    return (compileZoneQuestion(positive, sets)(hiderStation) ? POSITIVE[q.type] : NEGATIVE[q.type]) as Question["answer"];
+  }
   return (compileQuestion(positive, sets)(hider) ? POSITIVE[q.type] : NEGATIVE[q.type]) as Question["answer"];
 }
 

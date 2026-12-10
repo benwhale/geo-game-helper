@@ -1,4 +1,4 @@
-import { formatDistance, PRESETS } from "../core/game";
+import { effectivePreset, formatDistance } from "../core/game";
 import { haversine, MILE_M, type LatLon } from "../core/geo";
 import { answerFor, describeQuestion, MissingFeaturesError, tentacleOptions, type Question } from "../core/questions";
 import { el, field, options } from "./dom";
@@ -24,8 +24,8 @@ interface Draft {
 }
 
 const drafts: Record<"ask" | "answer", Draft> = {
-  ask: { type: "radar", radiusM: MILE_M, subject: "", route: -1, answer: "yes" },
-  answer: { type: "radar", radiusM: MILE_M, subject: "", route: -1, answer: "yes" },
+  ask: { type: "radar", radiusM: 0, subject: "", route: -1, answer: "yes" },
+  answer: { type: "radar", radiusM: 0, subject: "", route: -1, answer: "yes" },
 };
 
 const TYPES: { value: QType; label: string }[] = [
@@ -88,7 +88,13 @@ export function questionForm(
   helpers: FormHelpers,
 ): HTMLElement {
   const d = drafts[mode];
-  const preset = PRESETS[state.settings.size];
+  const preset = effectivePreset(state.settings.size, state.settings.ruleset);
+  const types = TYPES.filter((t) => preset.types.includes(t.value));
+  if (!preset.types.includes(d.type)) {
+    d.type = "radar";
+    d.answer = "yes";
+  }
+  if (d.type === "radar" && !preset.radarM.includes(d.radiusM)) d.radiusM = preset.radarM[0];
   const container = el("div", { class: "card" });
   const rerender = () => container.replaceWith(questionForm(state, mode, onDone, helpers));
   const fallback = state.lastPoint ?? state.settings.origin ?? undefined;
@@ -124,12 +130,12 @@ export function questionForm(
 
   const parts: (HTMLElement | null)[] = [];
   parts.push(
-    select("Question", d.type, TYPES, (v) => {
+    select("Question", d.type, types, (v) => {
       d.type = v as QType;
       d.subject = "";
       d.answer = v === "tentacles" ? "" : ANSWERS[v as Exclude<QType, "tentacles">][0];
       if (v === "tentacles") d.radiusM = preset.tentacles[0]?.radiusM ?? MILE_M;
-      if (v === "radar") d.radiusM = MILE_M;
+      if (v === "radar") d.radiusM = preset.radarM[0];
       d.result = undefined;
     }),
   );
@@ -281,7 +287,9 @@ export function questionForm(
             else if (!d.hider) d.result = "Set where you are hiding";
             else {
               try {
-                const a = answerFor(q, d.hider, state.sets);
+                // Station questions are about the zone's own station when one is selected.
+                const z = state.selected !== null ? state.zones[state.selected] : undefined;
+                const a = answerFor(q, d.hider, state.sets, z?.station);
                 if (q.type === "transit-line") {
                   const r = state.feed?.routes[q.route];
                   q.routeName = r ? r.shortName || r.longName || r.id : "";

@@ -97,6 +97,7 @@ export function reach(
   const legs: (Leg | null)[] = new Array(nStops).fill(null);
   const boarded = new Int32Array(tt.tripRoute.length).fill(-1);
   const paths = footpaths(tt, walk.maxTransferM);
+  const minTransfer = tt.feed.minTransfer;
 
   for (const s of stopIndex(tt).within(origin, walk.maxAccessM)) {
     const d = haversine(origin, tt.feed.stops[s]);
@@ -130,7 +131,7 @@ export function reach(
     const arr = tt.arrTime[c];
     if (arr > endTime || arr >= arrival[to]) continue;
     arrival[to] = arr;
-    ready[to] = Math.min(ready[to], arr + walk.transferSlack);
+    ready[to] = Math.min(ready[to], arr + Math.max(walk.transferSlack, minTransfer.get(to) ?? 0));
     legs[to] = { kind: "ride", board: boarded[trip], alight: c };
     const fp = paths[to];
     for (let k = 0; k < fp.length; k += 2) {

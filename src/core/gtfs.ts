@@ -1,6 +1,21 @@
 import { unzipSync } from "fflate";
 import { parseCsv } from "./csv";
-import type { LatLon } from "./geo";
+import { haversine, type LatLon } from "./geo";
+
+/** Same-named stops without a parent station within this distance form one station. */
+export const STOP_CLUSTER_M = 150;
+
+/** Stop name without stop letters, bay numbers or bracketed indicators. */
+export function cleanStopName(name: string): string {
+  return name
+    .replace(/\s*\((?:stop|stand|bay|platform|stance)?\s*[a-z0-9]{0,4}\)\s*$/i, "")
+    .replace(/\s+(?:stop|stand|bay|stance)\s+[a-z0-9]{1,4}$/i, "")
+    .trim();
+}
+
+function stopGroupName(name: string): string {
+  return cleanStopName(name).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
 
 /** A boarding point (platform or stop) from stops.txt. */
 export interface Stop extends LatLon {
@@ -62,6 +77,8 @@ export interface GtfsFeed {
   frequencies: Map<number, Frequency[]>;
   /** Earliest and latest service dates found, YYYYMMDD. */
   dateRange: [string, string] | null;
+  /** Minimum change time at a stop (transfers.txt, same stop, type 2), seconds. */
+  minTransfer: Map<number, number>;
 }
 
 /** Parse "HH:MM:SS" (hours may exceed 24) to seconds. NaN when empty. */
@@ -133,6 +150,27 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     }
     return i;
   };
+  // Stops without a parent station (all UK bus stops in NaPTAN-based feeds)
+  // are grouped with same-named stops close by, so the two sides of a road
+  // become one station and one hiding zone.
+  const clusters = new Map<string, number[]>();
+  const clusterFor = (r: Record<string, string>, lat: number, lon: number): number => {
+    const key = stopGroupName(r.stop_name);
+    if (key) {
+      for (const st of clusters.get(key) ?? []) {
+        const c = stations[st];
+        if (haversine(c, { lat, lon }) <= STOP_CLUSTER_M) return st;
+      }
+    }
+    const st = stationFor(`stop:${r.stop_id}`, r);
+    stations[st].name = cleanStopName(r.stop_name);
+    if (key) {
+      let list = clusters.get(key);
+      if (!list) clusters.set(key, (list = []));
+      list.push(st);
+    }
+    return st;
+  };
   for (const r of rawStops) {
     const lt = r.location_type || "0";
     if (lt !== "0") continue;
@@ -140,7 +178,7 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     const lon = +r.stop_lon;
     if (!Number.isFinite(lat) || !Number.isFinite(lon) || (lat === 0 && lon === 0)) continue;
     const parent = r.parent_station ? parents.get(r.parent_station) : undefined;
-    const st = parent ? stationFor(parent.stop_id, parent) : stationFor(r.stop_id, r);
+    const st = parent ? stationFor(parent.stop_id, parent) : clusterFor(r, lat, lon);
     const i = stops.length;
     stopIdx.set(r.stop_id, i);
     stops.push({ id: r.stop_id, name: r.stop_name, lat, lon, station: st });
@@ -164,7 +202,7 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
       id: r.route_id,
       shortName: r.route_short_name,
       longName: r.route_long_name,
-      type: +r.route_type || 3,
+      type: Number.isFinite(parseInt(r.route_type, 10)) ? parseInt(r.route_type, 10) : 3,
       color: r.route_color ? `#${r.route_color}` : undefined,
     });
   });
@@ -247,6 +285,24 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     });
   });
 
+  // Interchange times. UK rail feeds converted from CIF set these at big
+  // stations (often 5 to 15 minutes).
+  const minTransfer = new Map<number, number>();
+  parseCsv(get("transfers.txt"), (r) => {
+    if (r.transfer_type !== "2" || r.from_stop_id !== r.to_stop_id) return;
+    const st = stopIdx.get(r.from_stop_id);
+    const secs = +r.min_transfer_time;
+    if (st !== undefined && Number.isFinite(secs)) minTransfer.set(st, secs);
+  });
+  // A minimum change time set on a parent station applies to its platforms.
+  parseCsv(get("transfers.txt"), (r) => {
+    if (r.transfer_type !== "2" || r.from_stop_id !== r.to_stop_id) return;
+    const st = stationIdx.get(r.from_stop_id);
+    const secs = +r.min_transfer_time;
+    if (st === undefined || !Number.isFinite(secs)) return;
+    for (const stop of stations[st].stops) if (!minTransfer.has(stop)) minTransfer.set(stop, secs);
+  });
+
   return {
     stops,
     stations,
@@ -256,6 +312,7 @@ export function parseGtfs(files: Map<string, string>): GtfsFeed {
     exceptions,
     frequencies,
     dateRange: minDate <= maxDate ? [minDate, maxDate] : null,
+    minTransfer,
   };
 }
 
@@ -373,4 +430,59 @@ export function buildTimetable(feed: GtfsFeed, date: string): Timetable {
     tt.trip[i] = c[4];
   }
   return tt;
+}
+
+/**
+ * Combine several feeds (for example a regional bus feed and a national
+ * rail feed) into one. Ids are prefixed per feed so they cannot clash.
+ * Stops from different feeds are not merged: walking transfers between
+ * nearby stops connect them.
+ */
+export function mergeFeeds(feeds: GtfsFeed[]): GtfsFeed {
+  if (feeds.length === 1) return feeds[0];
+  const out: GtfsFeed = {
+    stops: [],
+    stations: [],
+    routes: [],
+    trips: [],
+    calendars: new Map(),
+    exceptions: new Map(),
+    frequencies: new Map(),
+    dateRange: null,
+    minTransfer: new Map(),
+  };
+  feeds.forEach((f, k) => {
+    const p = `${k}:`;
+    const stopOff = out.stops.length;
+    const stationOff = out.stations.length;
+    const routeOff = out.routes.length;
+    const tripOff = out.trips.length;
+    for (const s of f.stops) out.stops.push({ ...s, id: p + s.id, station: s.station + stationOff });
+    for (const s of f.stations)
+      out.stations.push({
+        ...s,
+        id: p + s.id,
+        stops: s.stops.map((i) => i + stopOff),
+        routes: s.routes.map((i) => i + routeOff),
+      });
+    for (const r of f.routes) out.routes.push({ ...r, id: p + r.id });
+    for (const t of f.trips)
+      out.trips.push({
+        id: p + t.id,
+        route: t.route + routeOff,
+        service: p + t.service,
+        stopTimes: t.stopTimes.map((st) => ({ ...st, stop: st.stop + stopOff })),
+      });
+    for (const [id, c] of f.calendars) out.calendars.set(p + id, c);
+    for (const [id, e] of f.exceptions) out.exceptions.set(p + id, e);
+    for (const [t, fr] of f.frequencies) out.frequencies.set(t + tripOff, fr);
+    for (const [st, secs] of f.minTransfer) out.minTransfer.set(st + stopOff, secs);
+    if (f.dateRange) {
+      const [a, b] = f.dateRange;
+      out.dateRange = out.dateRange
+        ? [a < out.dateRange[0] ? a : out.dateRange[0], b > out.dateRange[1] ? b : out.dateRange[1]]
+        : [a, b];
+    }
+  });
+  return out;
 }

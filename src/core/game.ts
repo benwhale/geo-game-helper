@@ -66,3 +66,54 @@ export function formatDistance(m: number): string {
   }
   return m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`;
 }
+
+export type Ruleset = "standard" | "expert";
+
+export type QuestionType = "radar" | "thermometer" | "measuring" | "matching" | "tentacles" | "transit-line";
+
+export interface RulesetInfo {
+  key: Ruleset;
+  label: string;
+  /** Question types this tool can apply under the ruleset. */
+  types: QuestionType[];
+  radarMi?: number[];
+  thermometerMi?: number[];
+  /** Categories on the ruleset's card that the tool cannot compute yet. */
+  notSupported: string[];
+}
+
+/**
+ * Expert Mode, from the question menu shown in Hide + Seek: Italy (season
+ * 20). Measuring and tentacles are gone, radar and thermometer lose their
+ * short and medium options, and weather questions are added. Matching
+ * draws 2 keep 1 on a yes and 4 keep 2 on a no.
+ */
+export const RULESETS: Record<Ruleset, RulesetInfo> = {
+  standard: {
+    key: "standard",
+    label: "Standard (home game rules)",
+    types: ["radar", "thermometer", "measuring", "matching", "tentacles", "transit-line"],
+    notSupported: ["photo", "admin divisions", "coastline", "borders", "body of water", "sea level", "landmass"],
+  },
+  expert: {
+    key: "expert",
+    label: "Expert Mode (season 20)",
+    types: ["radar", "thermometer", "matching", "transit-line"],
+    radarMi: [0.25, 5, 10, 25, 50],
+    thermometerMi: [25, 50],
+    notSupported: ["weather", "photo", "admin divisions 1 to 4", "coast or beach", "body of water"],
+  },
+};
+
+/** The preset for a size with a ruleset's question menu applied. */
+export function effectivePreset(size: GameSize, ruleset: Ruleset = "standard"): GamePreset & { types: QuestionType[] } {
+  const base = PRESETS[size];
+  const r = RULESETS[ruleset];
+  return {
+    ...base,
+    radarM: r.radarMi ? r.radarMi.map((m) => m * MILE_M) : base.radarM,
+    thermometerM: r.thermometerMi ? r.thermometerMi.map((m) => m * MILE_M) : base.thermometerM,
+    tentacles: r.types.includes("tentacles") ? base.tentacles : [],
+    types: r.types,
+  };
+}

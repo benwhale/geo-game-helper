@@ -73,8 +73,16 @@ a heuristic: seekers move, and real seekers are not perfect.
 
 ### Data
 
-* GTFS: loaded from a zip the user picks. Most cities publish one
-  (Transitland and the Mobility Database list them).
+* GTFS: one or more zips the user picks, merged in the browser (ids are
+  prefixed per feed; walking transfers join stops across feeds). Most
+  cities publish one (Transitland and the Mobility Database list them).
+* UK first: England's buses come from the Bus Open Data Service as GTFS,
+  rail from the National Rail CIF timetable converted to GTFS, and Scotland
+  and Wales buses from TNDS TransXChange converted to GTFS. These are
+  national files, so `npm run trim` streams a zip down to a bounding box
+  and date window before it goes near a browser.
+* Hiding zones can be limited to non-bus stations, as UK feeds include
+  every bus stop.
 * Places for matching, measuring and tentacles: fetched live from the
   Overpass API for the current map area, or loaded from a GeoJSON file.
 

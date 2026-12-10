@@ -42,6 +42,18 @@ const RAIL_TYPES = new Set([0, 1, 2, 5, 7, 12, 100, 101, 102, 103, 106, 109, 400
 export const isRailRouteType = (t: number) =>
   RAIL_TYPES.has(t) || (t >= 100 && t < 200) || (t >= 400 && t < 500) || (t >= 900 && t < 1000);
 
+/** GTFS route types for buses and coaches (basic and extended). */
+export const isBusRouteType = (t: number) => t === 3 || t === 11 || (t >= 200 && t < 300) || (t >= 700 && t < 800);
+
+/**
+ * Whether a station is served by anything other than buses: rail, metro,
+ * tram, ferry, cable car and so on. Many UK games only allow hiding zones at
+ * these, as there are tens of thousands of bus stops.
+ */
+export function isNonBusStation(feed: GtfsFeed, station: number): boolean {
+  return feed.stations[station].routes.some((r) => !isBusRouteType(feed.routes[r].type));
+}
+
 /** Feature sets derived from a GTFS feed, available without network access. */
 export function gtfsFeatureSets(feed: GtfsFeed): FeatureSet[] {
   const stations: Feature[] = feed.stations.map((s) => ({
