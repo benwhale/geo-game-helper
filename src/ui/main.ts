@@ -77,9 +77,11 @@ export interface AppState {
   /** The zips the feed came from, kept to reload it for another date. */
   feedFiles: { name: string; data: Uint8Array }[] | null;
   /** Set when the timetable was fetched for an area by the app's server. */
-  feedArea: { bbox: BBox; date: string } | null;
+  feedArea: FeedArea | null;
   /** The app's server can fetch timetables (not on the static build). */
   serverTimetables: boolean;
+  /** Names of the server's timetable sources, by id. */
+  sourceLabels: Record<string, string>;
   /** Game area the OpenStreetMap places were last fetched for. */
   placesArea: string;
   tt: Timetable | null;
@@ -105,8 +107,9 @@ const state: AppState = {
   feed: null,
   feedName: "",
   feedFiles: null,
-  feedArea: loadJson<{ bbox: BBox; date: string }>("feedArea") ?? null,
+  feedArea: loadJson<FeedArea>("feedArea") ?? null,
   serverTimetables: false,
+  sourceLabels: {},
   placesArea: "",
   tt: null,
   sets: new Map(),
@@ -425,8 +428,20 @@ function walkOpts() {
 
 // ------------------------------------------------- timetables from the server
 
+/**
+ * The area and day a server-fetched timetable covers, and which sources it
+ * came from (missing on timetables fetched before National Rail was added).
+ */
+interface FeedArea {
+  bbox: BBox;
+  date: string;
+  sources?: string[];
+}
+
 /** Half-width of the area fetched around the start point, per game size. */
 const AREA_KM: Record<GameSize, number> = { small: 15, medium: 35, large: 100 };
+/** How near a bus region's boundary the start must be to fetch that region too. */
+const REGION_REACH_KM: Record<GameSize, number> = { small: 3, medium: 8, large: 30 };
 
 function gameArea(origin: LatLon, halfKm = AREA_KM[state.settings.size]): BBox {
   const km = halfKm * 1000;
@@ -441,7 +456,8 @@ const boxQuery = (b: BBox) =>
 /** Whether the server-fetched timetable covers this start point and day. */
 function areaCovers(origin: LatLon): boolean {
   const a = state.feedArea;
-  if (!a || a.date !== serviceDate()) return false;
+  // Timetables fetched before National Rail was added are fetched again.
+  if (!a || a.date !== serviceDate() || !a.sources) return false;
   const need = gameArea(origin);
   const e = 1e-6;
   return (
@@ -458,31 +474,32 @@ async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
   const date = serviceDate();
   try {
     setStatus("Finding timetables for this area...");
-    // Pick regions by the area near the start only: a London game then needs
-    // just the London feed (which has the routes out of London too) rather
-    // than three regions. The timetable itself covers the whole area.
-    // Large games pick regions from the whole area: a 3-hour hider can reach
-    // buses that never enter the start's region.
-    const pickKm = state.settings.size === "large" ? AREA_KM.large : 15;
-    const r = await fetch(`api/timetables/regions?${boxQuery(gameArea(origin, pickKm))}`);
+    // Bus regions are picked by distance from the start: each region's feed
+    // has the buses that cross into its neighbours, so a Manchester game
+    // needs only the North West, while a start near a boundary also gets the
+    // other side. National Rail covers all of Great Britain. The timetables
+    // themselves are cut to the whole game area.
+    const km = REGION_REACH_KM[state.settings.size];
+    const r = await fetch(`api/timetables/regions?lat=${origin.lat.toFixed(5)}&lon=${origin.lon.toFixed(5)}&km=${km}`);
     if (!r.ok) throw new Error(await r.text());
     const { regions } = (await r.json()) as { regions: string[] };
     if (!regions.length) {
-      setStatus("No timetables for this area: automatic timetables cover England only. Load a GTFS zip instead.", true);
+      setStatus("No timetables for this area: automatic timetables cover Great Britain only. Load a GTFS zip instead.", true);
       return false;
     }
     const files: { name: string; data: Uint8Array }[] = [];
     for (const [k, region] of regions.entries()) {
-      const name = region.replace(/_/g, " ");
+      const name = state.sourceLabels[region] ?? region.replace(/_/g, " ");
+      const from = region === "national_rail" ? "National Rail open data" : "the Bus Open Data Service";
       setStatus(
-        `Getting the ${name} timetable (${k + 1} of ${regions.length}). The first time each day your server downloads it from the Bus Open Data Service, which can take a few minutes...`,
+        `Getting the ${name} timetable (${k + 1} of ${regions.length}). The first time each day your server downloads it from ${from}, which can take a few minutes...`,
       );
       const res = await fetch(`api/timetables/${region}.zip?date=${date}&${boxQuery(bbox)}`);
       if (!res.ok) throw new Error(`${name}: ${await res.text()}`);
       files.push({ name: `${name} ${state.settings.date}`, data: new Uint8Array(await res.arrayBuffer()) });
     }
     // The server rounds the area outward; remember what it actually served.
-    await loadFeeds(files, true, { bbox: snapBox(bbox), date });
+    await loadFeeds(files, true, { bbox: snapBox(bbox), date, sources: regions });
     return !!state.feed && state.feedArea !== null;
   } catch (e) {
     setStatus(`Could not get timetables: ${(e as Error).message}`, true);
@@ -493,7 +510,7 @@ async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
 async function loadFeeds(
   files: { name: string; data: Uint8Array }[],
   store: boolean,
-  area: { bbox: BBox; date: string } | null = null,
+  area: FeedArea | null = null,
 ) {
   const names = files.map((f) => f.name).join(", ");
   setStatus(`Reading ${names}...`);
@@ -738,15 +755,15 @@ function setupSection(): HTMLElement {
       ? el(
           "div",
           { class: "muted" },
-          el("strong", {}, "Automatic in England: "),
-          "set the hider's start point below and press Calculate. Your server fetches the bus, tram and Tube timetables and the map places around it.",
+          el("strong", {}, "Automatic in Great Britain: "),
+          "set the hider's start point below and press Calculate. Your server fetches National Rail, the bus, tram and Tube timetables (England only) and the map places around it.",
         )
       : null,
     el(
       "div",
       { class: "muted" },
       state.serverTimetables
-        ? "Or use your own GTFS zips (for National Rail, or outside England). Search "
+        ? "Or use your own GTFS zips (for buses outside England, or abroad). Search "
         : "Load a GTFS zip for the game area. Most cities publish one: search ",
       el("a", { href: "https://www.transit.land/operators", target: "_blank" }, "Transitland"),
       " or the ",
@@ -1319,7 +1336,12 @@ render();
 // Reload the last timetable so a page refresh mid-game keeps working.
 // Is this served by the app's own server, which can fetch timetables?
 const serverCheck = fetch("api/timetables")
-  .then((r) => r.ok && (r.headers.get("content-type") ?? "").includes("json"))
+  .then(async (r) => {
+    if (!r.ok || !(r.headers.get("content-type") ?? "").includes("json")) return false;
+    const { regions } = (await r.json()) as { regions: { id: string; label: string }[] };
+    for (const { id, label } of regions) state.sourceLabels[id] = label;
+    return true;
+  })
   .catch(() => false)
   .then((ok) => {
     state.serverTimetables = ok;
@@ -1329,6 +1351,6 @@ const serverCheck = fetch("api/timetables")
 loadFile("gtfs").then(async (f) => {
   await serverCheck;
   if (!f?.files?.length) return;
-  await loadFeeds(f.files, false, loadJson<{ bbox: BBox; date: string }>("feedArea") ?? null);
+  await loadFeeds(f.files, false, loadJson<FeedArea>("feedArea") ?? null);
   if (state.settings.origin) await calculate();
 });

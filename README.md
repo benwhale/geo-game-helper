@@ -27,12 +27,13 @@ npm test
 npm run build    # static site in dist/
 ```
 
-1. **In England**, when the app is served by its own server (`npm run dev`,
+1. **In Great Britain**, when the app is served by its own server (`npm run dev`,
    `npm run phone`, `vite preview` or the Docker setup), you can skip this
    step: set the start point and press Calculate, and the server fetches
-   the timetables and places for that area (see
-   [Automatic timetables](#automatic-timetables-england)). Otherwise, or for
-   National Rail and other countries, download a GTFS zip for the game area
+   National Rail, the buses, trams and Tube (England), and the places for
+   that area (see [Automatic timetables](#automatic-timetables-great-britain)).
+   Otherwise, or for buses in Scotland and Wales and other countries,
+   download a GTFS zip for the game area
    (Transitland or the Mobility Database list feeds for most cities and
    many countries, and see UK timetables below) and load it. You can load
    several at once.
@@ -152,16 +153,19 @@ The game is stored as a list of actions (`src/core/sim/game.ts`) that
 every browser replays, so a relay server for over-the-internet play only
 has to pass actions along (see `Transport` in `src/core/sim/share.ts`).
 
-## Automatic timetables (England)
+## Automatic timetables (Great Britain)
 
 Browsers cannot download the Bus Open Data Service feeds themselves: the
 site sends no CORS headers and the files are hundreds of megabytes. So
 the app's own server does it (`server/timetables.ts`, a Vite plugin, so
 it runs wherever the app is served with Vite, including the Docker setup):
 
-1. When you press Calculate, the app asks for the BODS regions around the
-   start point (London only for a London game; Manchester touches the
-   North West, Yorkshire and East Midlands).
+1. When you press Calculate, the app asks for the timetables for the
+   start point: the BODS region it is in (from the ONS region boundaries
+   in `server/regionShapes.ts`), any other region within 3 km (small
+   game), 8 km (medium) or 30 km (large) of it, and National Rail. A
+   Manchester or London game gets just its own region plus rail, since
+   each region's feed already has the buses that cross its boundary.
 2. The server downloads each region's GTFS (at most once a day; BODS
    updates daily), cuts it down to the game day and about 35 km around the
    start (15 km small, 100 km large), and caches the result.
@@ -183,11 +187,25 @@ can be cut again without re-downloading. Only one day is cut at a time, so
 the server needs about 1 GB of memory at most. Only the app itself can ask
 for timetables: requests from other websites are refused.
 
-For a large game the app takes every region the whole area touches. For
-small and medium games it takes the regions within 15 km of the start
-(the London feed already includes the routes out of London).
+### National Rail
 
-Not covered: National Rail, Scotland and Wales. Load those as zips.
+National Rail comes from [Planar Network's daily GTFS build](https://planarnetwork.github.io/gb-transit/)
+of the Rail Delivery Group timetable
+(`gtfs-national-rail-only.zip`, about 25 MB, all of Great Britain, three
+months ahead). It needs no account or API key. It is the same file
+[Transitous](https://transitous.org) uses. It contains data from the Rail
+Delivery Group under the Rail Settlement Plan data licence, the DfT under
+the Open Government Licence and National Rail Enquiries under the
+Knowledgebase licence. Cutting it to a day and area takes about 3 seconds.
+
+To use your own build instead (for example one you convert yourself from
+the Rail Data Marketplace "Timetable - Full Refresh" CIF with
+[UK2GTFS](https://itsleeds.github.io/UK2GTFS/) or
+[dtd2mysql](https://github.com/planarnetwork/dtd2mysql)), set
+`RAIL_GTFS_URL` to its address in the server's environment.
+
+Not covered automatically: buses, trams and ferries in Scotland and Wales.
+Load those as zips.
 
 ## UK timetables
 
@@ -197,7 +215,7 @@ Open Government Licence):
 | Area | Source | Format |
 |---|---|---|
 | England buses (and trams that report to it) | [Bus Open Data Service](https://data.bus-data.dft.gov.uk/timetable/download/), updated daily | GTFS download available |
-| Great Britain rail | National Rail timetable from the [Rail Data Marketplace](https://raildata.org.uk) / Network Rail | CIF, convert with [UK2GTFS](https://itsleeds.github.io/UK2GTFS/) or [ATOCCIF2GTFS](https://github.com/odileeds/ATOCCIF2GTFS) |
+| Great Britain rail | [Planar Network GTFS](https://planarnetwork.github.io/gb-transit/) (fetched automatically), built from the Rail Delivery Group timetable on the [Rail Data Marketplace](https://raildata.org.uk) | GTFS, or CIF to convert with [UK2GTFS](https://itsleeds.github.io/UK2GTFS/) |
 | Scotland and Wales buses | [Traveline National Dataset](https://www.data.gov.uk/dataset/traveline-national-dataset) | TransXChange, convert with UK2GTFS |
 | Greater Manchester buses and Metrolink | [TfGM GTFS](https://www.data.gov.uk/dataset/gm-public-transport-schedules-gtfs) | GTFS |
 | Historical GB snapshots | [UBDC timetable archive](https://ubdc.ac.uk/news/an-open-access-public-transport-timetable-archive-for-great-britain) | GTFS and TransXChange |

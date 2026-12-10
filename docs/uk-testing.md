@@ -74,5 +74,7 @@ Hammersmith & City then the EL3 bus, all inside the hour.
 * With every bus stop as a zone, the difficulty score is about log2 of the
   zone count for every zone (13 questions in London), so it does not tell
   zones apart. It is far more useful with "no buses" zones.
-* National Rail still needs the CIF to GTFS conversion described in the
-  README.
+* National Rail is now fetched automatically (see the README). With it, a
+  medium game from St Peter's Square at 09:30 on Friday 11 December 2026
+  reaches 210 non-bus zones instead of 91, including Bolton (09:53),
+  Stockport (09:54), Macclesfield (10:17) and Wigan North Western (10:25).

@@ -14,6 +14,8 @@ services:
       UPDATE_INTERVAL: "300"
       # Downloaded timetables live on the volume, outside the source tree.
       TIMETABLE_CACHE: /data/timetables
+      # National Rail needs no key. To use your own GTFS build instead:
+      # RAIL_GTFS_URL: https://example.org/national-rail.zip
     volumes:
       - data:/data
 volumes:

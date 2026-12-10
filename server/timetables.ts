@@ -1,12 +1,17 @@
 /**
  * Timetables on demand. Browsers cannot download the Bus Open Data Service
  * (BODS) feeds themselves (no CORS headers, and the files are huge), so the
- * app's own server does it: it downloads a region's GTFS once a day, cuts
+ * app's own server does it: it downloads a source's GTFS once a day, cuts
  * it down to the game day and the game area, caches the result and serves
  * it. The app asks for the area around the hider's start point.
  *
+ * Sources are the nine BODS regions of England (buses, trams, the Tube) and
+ * National Rail for all of Great Britain, from Planar Network's daily GTFS
+ * build of the Rail Delivery Group timetable (no account needed).
+ *
  *   GET api/timetables                       -> { regions: [{ id, label }] }
- *   GET api/timetables/regions?<box>         -> { regions: [id] } covering the box
+ *   GET api/timetables/regions?lat=&lon=&km= -> { regions: [id] } for a start point,
+ *                                               home region first
  *   GET api/timetables/<region>.zip?date=YYYYMMDD&<box>
  *                                            -> GTFS zip for that day and area
  *
@@ -26,54 +31,94 @@ import { pipeline } from "node:stream/promises";
 import { createInflateRaw } from "node:zlib";
 import type { Plugin } from "vite";
 import { snapBox, type BBox } from "../src/core/geo";
+import { REGION_SHAPES } from "./regionShapes";
 import { listZip, type ZipEntry } from "../src/core/zip";
 import { trimDays, type EntryStreamer } from "./trimDay";
 
 export interface Region {
-  /** BODS region slug. */
+  /** BODS region slug, or "national_rail". */
   id: string;
   label: string;
-  /** Rough bounding box, generous at the edges. */
-  bbox: BBox;
 }
-
-const box = (minLat: number, minLon: number, maxLat: number, maxLon: number): BBox => ({
-  minLat,
-  minLon,
-  maxLat,
-  maxLon,
-});
 
 /**
  * The BODS regions of England. BODS covers buses, trams, the Tube and some
  * light rail in England; National Rail, Scotland and Wales are not in it.
  */
 export const REGIONS: Region[] = [
-  { id: "london", label: "London", bbox: box(51.28, -0.52, 51.7, 0.34) },
-  { id: "south_east", label: "South East", bbox: box(50.57, -1.96, 52.2, 1.46) },
-  { id: "east_anglia", label: "East of England", bbox: box(51.45, -0.75, 53.0, 1.77) },
-  { id: "south_west", label: "South West", bbox: box(49.86, -6.42, 52.12, -1.48) },
-  { id: "west_midlands", label: "West Midlands", bbox: box(51.83, -3.24, 53.23, -1.17) },
-  { id: "east_midlands", label: "East Midlands", bbox: box(51.97, -2.04, 53.63, 0.36) },
-  { id: "yorkshire", label: "Yorkshire", bbox: box(53.3, -2.57, 54.57, 0.15) },
-  { id: "north_west", label: "North West", bbox: box(52.95, -3.65, 55.19, -1.9) },
-  { id: "north_east", label: "North East", bbox: box(54.45, -2.7, 55.82, -1.13) },
+  { id: "london", label: "London" },
+  { id: "south_east", label: "South East" },
+  { id: "east_anglia", label: "East of England" },
+  { id: "south_west", label: "South West" },
+  { id: "west_midlands", label: "West Midlands" },
+  { id: "east_midlands", label: "East Midlands" },
+  { id: "yorkshire", label: "Yorkshire" },
+  { id: "north_west", label: "North West" },
+  { id: "north_east", label: "North East" },
 ];
 
-const intersects = (a: BBox, b: BBox) =>
-  a.minLat <= b.maxLat && b.minLat <= a.maxLat && a.minLon <= b.maxLon && b.minLon <= a.maxLon;
-const inside = (a: BBox, b: BBox) =>
-  a.minLat >= b.minLat && a.maxLat <= b.maxLat && a.minLon >= b.minLon && a.maxLon <= b.maxLon;
+/** National Rail, all of Great Britain. */
+export const RAIL: Region = { id: "national_rail", label: "National Rail" };
+export const SOURCES: Region[] = [...REGIONS, RAIL];
 
 /**
- * Regions whose timetables cover a game area. A game entirely inside
- * London only needs the London feed: buses that cross the boundary are
- * in it too.
+ * Planar Network's GTFS of the Rail Delivery Group timetable, rebuilt
+ * every day (https://planarnetwork.github.io/gb-transit/). Contains data
+ * from the Rail Delivery Group under the Rail Settlement Plan data licence,
+ * DfT under OGL v3.0 and National Rail Enquiries under the Knowledgebase
+ * licence. RAIL_GTFS_URL overrides it, for example with your own build.
  */
-export function regionsFor(area: BBox): Region[] {
-  const london = REGIONS[0];
-  if (inside(area, london.bbox)) return [london];
-  return REGIONS.filter((r) => intersects(area, r.bbox));
+export const RAIL_GTFS_URL =
+  "https://github.com/planarnetwork/gb-transit/releases/latest/download/gtfs-national-rail-only.zip";
+
+/** Rough box around Great Britain, for deciding whether rail applies. */
+const GB: BBox = { minLat: 49.8, minLon: -8.7, maxLat: 60.9, maxLon: 1.9 };
+
+const KM_PER_DEG = 111.32;
+
+/** Distance in km from a point to a ring (0 inside it), flat-earth near the point. */
+function ringDistanceKm(lat: number, lon: number, ring: number[]): { inside: boolean; km: number } {
+  const kx = KM_PER_DEG * Math.cos((lat * Math.PI) / 180);
+  const ky = KM_PER_DEG;
+  let inside = false;
+  let best = Infinity;
+  for (let i = 0, j = ring.length - 2; i < ring.length; j = i, i += 2) {
+    const ax = (ring[j] - lon) * kx, ay = (ring[j + 1] - lat) * ky;
+    const bx = (ring[i] - lon) * kx, by = (ring[i + 1] - lat) * ky;
+    if (ay > 0 !== by > 0 && 0 < ax + ((0 - ay) * (bx - ax)) / (by - ay)) inside = !inside;
+    const dx = bx - ax, dy = by - ay;
+    const len = dx * dx + dy * dy;
+    const t = len ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len)) : 0;
+    best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+  }
+  return { inside, km: best };
+}
+
+/** Distance in km from a point to a region (0 when inside it). */
+export function regionDistanceKm(regionId: string, lat: number, lon: number): number {
+  let best = Infinity;
+  for (const ring of REGION_SHAPES[regionId] ?? []) {
+    const d = ringDistanceKm(lat, lon, ring);
+    if (d.inside) return 0;
+    best = Math.min(best, d.km);
+  }
+  return best;
+}
+
+/**
+ * Timetables for a game starting at a point: the BODS region it is in,
+ * plus any other region within `km` of it, nearest first, and National
+ * Rail anywhere in Great Britain. Each BODS region's feed includes the
+ * buses that cross into its neighbours, so a start well inside a region
+ * needs only that region; a start near a boundary also gets the other side.
+ */
+export function regionsNear(lat: number, lon: number, km: number): Region[] {
+  const near = REGIONS.map((r) => ({ r, d: regionDistanceKm(r.id, lat, lon) }))
+    .filter((x) => x.d <= km)
+    .sort((a, b) => a.d - b.d)
+    .map((x) => x.r);
+  const inGB = lat >= GB.minLat && lat <= GB.maxLat && lon >= GB.minLon && lon <= GB.maxLon;
+  return inGB ? [...near, RAIL] : near;
 }
 
 function parseBox(q: URLSearchParams): BBox {
@@ -103,6 +148,8 @@ export interface TimetableOptions {
   maxAgeHours?: number;
   /** Disk budget for cut-down days, in MB (default 2000). */
   daysBudgetMB?: number;
+  /** National Rail GTFS to download (default RAIL_GTFS_URL). */
+  railUrl?: string;
   /** For tests: where to get a region's zip from. */
   download?: (region: string, dest: string) => Promise<void>;
   log?: (msg: string) => void;
@@ -135,9 +182,9 @@ export const zlibStreamer: EntryStreamer = async (zip, entry: ZipEntry, onChunk)
   await done;
 };
 
-async function downloadBods(region: string, dest: string): Promise<void> {
-  const res = await fetch(BODS_URL(region));
-  if (!res.ok || !res.body) throw new Error(`BODS returned ${res.status} for ${region}`);
+async function downloadTo(url: string, dest: string): Promise<void> {
+  const res = await fetch(url);
+  if (!res.ok || !res.body) throw new Error(`${new URL(url).host} returned ${res.status}`);
   await pipeline(Readable.fromWeb(res.body as never), createWriteStream(dest));
 }
 
@@ -163,10 +210,11 @@ export class TimetableService {
       if (st && Date.now() - st.mtimeMs < maxAge) return path;
       await mkdir(join(this.opts.cacheDir, "regions"), { recursive: true });
       const tmp = `${path}.part`;
-      this.log(`downloading ${region} from BODS...`);
+      const url = region === RAIL.id ? (this.opts.railUrl ?? RAIL_GTFS_URL) : BODS_URL(region);
+      this.log(`downloading ${region} from ${new URL(url).host}...`);
       const t = Date.now();
       try {
-        await (this.opts.download ?? downloadBods)(region, tmp);
+        await (this.opts.download ?? ((_, dest) => downloadTo(url, dest)))(region, tmp);
         // A maintenance page served with status 200 must not replace a good copy.
         try {
           const entries = listZip(viewOf(await readFile(tmp)));
@@ -191,7 +239,7 @@ export class TimetableService {
 
   /** Path of a region's timetable for a game day and area, building it if needed. */
   async day(regionId: string, date: string, area: BBox): Promise<string> {
-    const region = REGIONS.find((r) => r.id === regionId);
+    const region = SOURCES.find((r) => r.id === regionId);
     if (!region) throw new HttpError(404, `Unknown region ${regionId}`);
     if (!ymd.test(date)) throw new HttpError(400, "date must be YYYYMMDD");
     const bbox = snapBox(area);
@@ -289,15 +337,20 @@ export class TimetableService {
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify(v));
         };
-        if (!m[1]) return json({ regions: REGIONS.map(({ id, label }) => ({ id, label })) });
-        const area = parseBox(url.searchParams);
+        if (!m[1]) return json({ regions: SOURCES.map(({ id, label }) => ({ id, label })) });
         if (m[1] === "regions") {
-          const regions = regionsFor(area);
+          const q = url.searchParams;
+          const lat = Number(q.get("lat")), lon = Number(q.get("lon")), km = Number(q.get("km") ?? 0);
+          if (![lat, lon, km].every(Number.isFinite) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || km < 0 || km > 150) {
+            throw new HttpError(400, "Give lat, lon and km (0 to 150)");
+          }
+          const regions = regionsNear(lat, lon, km);
           // Start the downloads now, in parallel; the app then asks for each
           // region's day in turn.
           for (const r of regions) this.region(r.id).catch(() => {});
           return json({ regions: regions.map((r) => r.id) });
         }
+        const area = parseBox(url.searchParams);
         const path = await this.day(m[1].slice(0, -4), url.searchParams.get("date") ?? "", area);
         const size = (await stat(path)).size;
         res.setHeader("Content-Type", "application/zip");
@@ -330,6 +383,7 @@ export class HttpError extends Error {
 export function timetablesPlugin(opts: Partial<TimetableOptions> = {}): Plugin {
   const service = new TimetableService({
     cacheDir: opts.cacheDir ?? process.env.TIMETABLE_CACHE ?? join(process.cwd(), ".cache", "timetables"),
+    railUrl: process.env.RAIL_GTFS_URL || undefined,
     ...opts,
   });
   return {
