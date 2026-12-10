@@ -12,6 +12,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 
 const PORT = 4173;
+const HTTPS_PORT = Number(process.env.PHONE_HTTPS_PORT || 8443);
 const dev = process.argv.includes("--dev");
 
 function findTailscale() {
@@ -48,9 +49,9 @@ if (!host) {
 
 if (!dev) run("npm", ["run", "build"]);
 
-// https://<host>/ -> http://localhost:PORT, in the background.
+// https://<host>:HTTPS_PORT/ -> http://127.0.0.1:PORT, in the background.
 // The first time, Tailscale may print a link to turn on HTTPS for your tailnet.
-run(tailscale, ["serve", "--bg", "--yes", String(PORT)], { shell: false });
+run(tailscale, ["serve", "--bg", "--yes", `--https=${HTTPS_PORT}`, `http://127.0.0.1:${PORT}`], { shell: false });
 
 // Run Vite's own script with this Node directly (no shell or npx), so that
 // stopping it stops Vite itself on every OS, including Windows.
@@ -64,14 +65,14 @@ const common = ["--host", "127.0.0.1", "--port", String(PORT), "--strictPort"];
 const viteArgs = dev ? [viteBin, ...common] : [viteBin, "preview", ...common];
 const server = spawn(process.execPath, viteArgs, { stdio: "inherit" });
 
-console.log(`\nOpen this on your phone (it must be signed in to Tailscale):\n\n  https://${host}/\n`);
+console.log(`\nOpen this on your phone (it must be signed in to Tailscale):\n\n  https://${host}:${HTTPS_PORT}/\n`);
 
 let stopped = false;
 function stop(code = 0) {
   if (stopped) return;
   stopped = true;
-  // Note: this turns off everything served on :443 from this machine.
-  spawnSync(tailscale, ["serve", "--https=443", "off"], { stdio: "inherit" });
+  // Only this app's port: other apps served from this machine keep running.
+  spawnSync(tailscale, ["serve", `--https=${HTTPS_PORT}`, "off"], { stdio: "inherit" });
   if (server.exitCode === null) server.kill();
   process.exit(code);
 }
