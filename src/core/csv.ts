@@ -77,11 +77,13 @@ export class CsvStream {
     let start = 0;
     let quoted = false; // inside a quoted field spanning lines
     let i = 0;
+    // Next quote at or after i (-1 for none). Kept between lines: searching
+    // afresh per line is quadratic when a chunk has no quotes at all.
+    let q = s.indexOf('"');
     for (;;) {
       const nl = s.indexOf("\n", i);
       if (nl < 0) break;
       // Count quotes in this piece to see if the newline is inside a field.
-      let q = s.indexOf('"', i);
       while (q >= 0 && q < nl) {
         quoted = !quoted;
         q = s.indexOf('"', q + 1);
