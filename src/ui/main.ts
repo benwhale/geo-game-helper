@@ -6,7 +6,7 @@ import { applyQuestion, CandidateGrid, type Zone } from "../core/candidates";
 import { scoreZones, type ZoneDifficulty } from "../core/difficulty";
 import { gtfsFeatureSets, isNonBusStation, type FeatureSet } from "../core/features";
 import { effectivePreset, formatDistance, PRESETS, RULESETS, type GameSize, type Ruleset } from "../core/game";
-import { bboxOf, MILE_M, offset, type BBox, type LatLon } from "../core/geo";
+import { bboxOf, MILE_M, offset, snapBox, type BBox, type LatLon } from "../core/geo";
 import {
   addDays,
   buildTimetable,
@@ -443,8 +443,7 @@ function areaCovers(origin: LatLon): boolean {
   const a = state.feedArea;
   if (!a || a.date !== serviceDate()) return false;
   const need = gameArea(origin);
-  // A little slack: the server rounds the area outward anyway.
-  const e = 0.01;
+  const e = 1e-6;
   return (
     need.minLat >= a.bbox.minLat - e &&
     need.maxLat <= a.bbox.maxLat + e &&
@@ -462,7 +461,10 @@ async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
     // Pick regions by the area near the start only: a London game then needs
     // just the London feed (which has the routes out of London too) rather
     // than three regions. The timetable itself covers the whole area.
-    const r = await fetch(`api/timetables/regions?${boxQuery(gameArea(origin, Math.min(15, AREA_KM[state.settings.size])))}`);
+    // Large games pick regions from the whole area: a 3-hour hider can reach
+    // buses that never enter the start's region.
+    const pickKm = state.settings.size === "large" ? AREA_KM.large : 15;
+    const r = await fetch(`api/timetables/regions?${boxQuery(gameArea(origin, pickKm))}`);
     if (!r.ok) throw new Error(await r.text());
     const { regions } = (await r.json()) as { regions: string[] };
     if (!regions.length) {
@@ -479,7 +481,8 @@ async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
       if (!res.ok) throw new Error(`${name}: ${await res.text()}`);
       files.push({ name: `${name} ${state.settings.date}`, data: new Uint8Array(await res.arrayBuffer()) });
     }
-    await loadFeeds(files, true, { bbox, date });
+    // The server rounds the area outward; remember what it actually served.
+    await loadFeeds(files, true, { bbox: snapBox(bbox), date });
     return !!state.feed && state.feedArea !== null;
   } catch (e) {
     setStatus(`Could not get timetables: ${(e as Error).message}`, true);

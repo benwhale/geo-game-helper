@@ -18,15 +18,15 @@
  * picking a zip by hand.
  */
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createInflateRaw } from "node:zlib";
 import type { Plugin } from "vite";
-import type { BBox } from "../src/core/geo";
-import type { ZipEntry } from "../src/core/zip";
+import { snapBox, type BBox } from "../src/core/geo";
+import { listZip, type ZipEntry } from "../src/core/zip";
 import { trimDays, type EntryStreamer } from "./trimDay";
 
 export interface Region {
@@ -76,15 +76,6 @@ export function regionsFor(area: BBox): Region[] {
   return REGIONS.filter((r) => intersects(area, r.bbox));
 }
 
-/** Round a box outward to a 0.05° grid, so nearby games share a cache entry. */
-export function snapBox(b: BBox): BBox {
-  const step = 0.05;
-  const down = (v: number) => Math.floor(v / step + 1e-9) * step;
-  const up = (v: number) => Math.ceil(v / step - 1e-9) * step;
-  const r = (v: number) => Math.round(v * 100) / 100;
-  return { minLat: r(down(b.minLat)), minLon: r(down(b.minLon)), maxLat: r(up(b.maxLat)), maxLon: r(up(b.maxLon)) };
-}
-
 function parseBox(q: URLSearchParams): BBox {
   const b = {
     minLat: Number(q.get("minLat")),
@@ -96,9 +87,9 @@ function parseBox(q: URLSearchParams): BBox {
     Object.values(b).every((v) => Number.isFinite(v)) &&
     b.minLat < b.maxLat &&
     b.minLon < b.maxLon &&
-    b.maxLat - b.minLat <= 6 &&
-    b.maxLon - b.minLon <= 10;
-  if (!ok) throw new HttpError(400, "Give minLat, minLon, maxLat and maxLon for an area up to about 600 km across");
+    b.maxLat - b.minLat <= 3 &&
+    b.maxLon - b.minLon <= 5;
+  if (!ok) throw new HttpError(400, "Give minLat, minLon, maxLat and maxLon for an area up to about 300 km across");
   return b;
 }
 
@@ -110,6 +101,8 @@ export interface TimetableOptions {
   cacheDir: string;
   /** Re-download a region after this many hours (BODS updates daily). */
   maxAgeHours?: number;
+  /** Disk budget for cut-down days, in MB (default 2000). */
+  daysBudgetMB?: number;
   /** For tests: where to get a region's zip from. */
   download?: (region: string, dest: string) => Promise<void>;
   log?: (msg: string) => void;
@@ -150,6 +143,9 @@ async function downloadBods(region: string, dest: string): Promise<void> {
 
 const ymd = /^\d{8}$/;
 
+/** A Uint8Array over a Buffer's memory, without copying it. */
+const viewOf = (b: Buffer) => new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+
 export class TimetableService {
   private readonly inFlight = new Map<string, Promise<string>>();
   constructor(private readonly opts: TimetableOptions) {}
@@ -171,6 +167,13 @@ export class TimetableService {
       const t = Date.now();
       try {
         await (this.opts.download ?? downloadBods)(region, tmp);
+        // A maintenance page served with status 200 must not replace a good copy.
+        try {
+          const entries = listZip(viewOf(await readFile(tmp)));
+          if (!entries.some((e) => e.name.toLowerCase().endsWith("stop_times.txt"))) throw new Error();
+        } catch {
+          throw new Error("the download is not a GTFS zip");
+        }
         await rename(tmp, path);
       } catch (e) {
         await unlink(tmp).catch(() => {});
@@ -197,34 +200,64 @@ export class TimetableService {
     const dir = join(this.opts.cacheDir, "days");
     const boxKey = [bbox.minLat, bbox.minLon, bbox.maxLat, bbox.maxLon].join("_");
     const path = join(dir, `${region.id}-${date}-${boxKey}-${srcTime}.zip`);
-    return this.once(`day:${path}`, async () => {
-      if (existsSync(path)) return path;
-      await mkdir(dir, { recursive: true });
-      await this.cleanDays(dir, srcTime);
-      this.log(`cutting ${region.id} down to ${date} in ${boxKey}...`);
-      const t = Date.now();
-      const zip = new Uint8Array(await readFile(src));
-      const chunks: Uint8Array[] = [];
-      const stats = await trimDays(zip, { date, bbox, stream: zlibStreamer }, (c) => chunks.push(c));
-      const tmp = `${path}.part`;
-      await writeFile(tmp, chunks);
-      await rename(tmp, path);
-      const mb = chunks.reduce((a, c) => a + c.length, 0) / 1e6;
-      this.log(
-        `${region.id} ${date}: ${stats.stops} stops, ${stats.trips} trips, ${mb.toFixed(0)} MB in ${((Date.now() - t) / 1000).toFixed(0)} s`,
-      );
-      return path;
-    });
+    return this.once(`day:${path}`, () =>
+      // One cut at a time: each holds a whole region zip in memory (up to
+      // ~420 MB) and is CPU-bound, so running them together gains nothing.
+      this.serial(async () => {
+        if (existsSync(path)) return path;
+        await mkdir(dir, { recursive: true });
+        await this.cleanDays(dir, srcTime);
+        this.log(`cutting ${region.id} down to ${date} in ${boxKey}...`);
+        const t = Date.now();
+        const zip = viewOf(await readFile(src));
+        const tmp = `${path}.part`;
+        const out = createWriteStream(tmp);
+        let bytes = 0;
+        const stats = await trimDays(zip, { date, bbox, stream: zlibStreamer }, (c) => {
+          bytes += c.length;
+          out.write(c);
+        });
+        await new Promise<void>((resolve, reject) => out.end((e?: Error | null) => (e ? reject(e) : resolve())));
+        await rename(tmp, path);
+        const mb = bytes / 1e6;
+        this.log(
+          `${region.id} ${date}: ${stats.stops} stops, ${stats.trips} trips, ${mb.toFixed(0)} MB in ${((Date.now() - t) / 1000).toFixed(0)} s`,
+        );
+        return path;
+      }),
+    );
   }
 
-  /** Remove days built from an older download, and days more than a week old. */
+  private queue: Promise<unknown> = Promise.resolve();
+  /** Run jobs one after another. */
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Remove days built from an older download or more than a week old, then
+   * the oldest days until the rest fit in the disk budget.
+   */
   private async cleanDays(dir: string, srcTime: number) {
     const weekAgo = Date.now() - 7 * 86400_000;
+    const kept: { path: string; size: number; mtime: number }[] = [];
     for (const f of await readdir(dir).catch(() => [] as string[])) {
+      const path = join(dir, f);
       const m = f.match(/-(\d+)\.zip$/);
-      const st = await stat(join(dir, f)).catch(() => null);
+      const st = await stat(path).catch(() => null);
       if (!st) continue;
-      if ((m && +m[1] < srcTime - 86400_000) || st.mtimeMs < weekAgo) await unlink(join(dir, f)).catch(() => {});
+      if ((m && +m[1] < srcTime - 86400_000) || st.mtimeMs < weekAgo || f.endsWith(".part")) {
+        await unlink(path).catch(() => {});
+      } else kept.push({ path, size: st.size, mtime: st.mtimeMs });
+    }
+    const budget = (this.opts.daysBudgetMB ?? 2000) * 1e6;
+    let total = kept.reduce((a, k) => a + k.size, 0);
+    for (const k of kept.sort((a, b) => a.mtime - b.mtime)) {
+      if (total <= budget) break;
+      await unlink(k.path).catch(() => {});
+      total -= k.size;
     }
   }
 
@@ -243,6 +276,14 @@ export class TimetableService {
       const url = new URL(req.url ?? "/", "http://x");
       const m = url.pathname.match(/\/api\/timetables(?:\/(regions|[a-z_]+\.zip))?\/?$/);
       if (!m || req.method !== "GET") return next();
+      // Only the app itself (or curl) may start downloads: a page on another
+      // site open on the same device could otherwise send these GETs.
+      const site = req.headers["sec-fetch-site"];
+      if (site && site !== "same-origin" && site !== "none") {
+        res.statusCode = 403;
+        res.end("Cross-site requests are not allowed");
+        return;
+      }
       try {
         const json = (v: unknown) => {
           res.setHeader("Content-Type", "application/json");

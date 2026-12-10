@@ -172,8 +172,16 @@ Changing the date or moving the start point outside the area fetches
 again. Zips you load yourself are never replaced.
 
 The cache lives in `.cache/timetables` or `$TIMETABLE_CACHE` (the Docker
-setup keeps it on its volume). Days built from an older download, or more
-than a week old, are deleted automatically.
+setup keeps it on its volume). Cut-down days are kept to 2 GB in total and
+deleted after a week or when their region is downloaded again. Each region
+you have played in stays as one full download (300 to 420 MB each) so it
+can be cut again without re-downloading. Only one day is cut at a time, so
+the server needs about 1 GB of memory at most. Only the app itself can ask
+for timetables: requests from other websites are refused.
+
+For a large game the app takes every region the whole area touches. For
+small and medium games it takes the regions within 15 km of the start
+(the London feed already includes the routes out of London).
 
 Not covered: National Rail, Scotland and Wales. Load those as zips.
 

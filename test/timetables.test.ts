@@ -1,6 +1,7 @@
 import { strToU8, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
-import { regionsFor, snapBox } from "../server/timetables";
+import { regionsFor } from "../server/timetables";
+import { snapBox } from "../src/core/geo";
 import { trimDays } from "../server/trimDay";
 import { loadGtfsZip, parseGtfs } from "../src/core/gtfs";
 import { DATE, toyFiles } from "./fixture";
@@ -80,5 +81,33 @@ describe("server timetables", () => {
       maxLat: 51.7,
       maxLon: 0.2,
     });
+  });
+});
+
+describe("timetable service", () => {
+  it("keeps the old copy when a download is not a zip, and cuts one day at a time", async () => {
+    const { mkdtemp, writeFile, utimes } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { TimetableService } = await import("../server/timetables");
+    const dir = await mkdtemp(join(tmpdir(), "tt-"));
+    let html = false;
+    const svc = new TimetableService({
+      cacheDir: dir,
+      log: () => {},
+      download: async (_region, dest) => {
+        await writeFile(dest, html ? "<html>Down for maintenance</html>" : zipOf(toyFiles()));
+      },
+    });
+    const london = { minLat: 51.3, minLon: -0.4, maxLat: 51.7, maxLon: 0.2 };
+    const a = await svc.day("london", DATE, london);
+    // Make the copy stale, then serve an HTML page as the "download".
+    const old = new Date(Date.now() - 2 * 86400_000);
+    await utimes(join(dir, "regions", "london.zip"), old, old);
+    html = true;
+    const [b, c] = await Promise.all([svc.day("london", "20261211", london), svc.day("london", "20261214", london)]);
+    expect(a).not.toBe(b);
+    expect(b).not.toBe(c);
+    expect(loadGtfsZip(new Uint8Array((await import("node:fs")).readFileSync(c))).stops.length).toBeGreaterThan(0);
   });
 });
