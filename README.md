@@ -78,6 +78,30 @@ window is closed), the serve config can stay on. Check it with
 `tailscale serve status` and clear it with `tailscale serve reset`. Stopping
 also turns off anything else this machine serves on HTTPS port 443.
 
+### Always on, with Docker
+
+To keep it running whenever the computer is on, and pick up new versions
+of `main` by itself, run it in Docker (Docker Desktop on Windows or macOS):
+
+```sh
+docker compose -f deploy/docker-compose.yml up -d --build
+tailscale serve --bg --https=10000 http://127.0.0.1:4173
+```
+
+The container clones this repository, builds it and serves it on
+`127.0.0.1:4173` (only this computer can reach it directly). Every five
+minutes it checks `main` for new commits and rebuilds; if a build fails it
+keeps serving the last good one. It restarts with Docker, and Tailscale
+remembers the `serve` setting, so after a reboot the app comes back on its
+own as long as Docker Desktop starts at login.
+
+Pick any free HTTPS port for `--https` (see `tailscale serve status`) so it
+does not clash with other apps you serve. Change `BRANCH` or
+`UPDATE_INTERVAL` in `deploy/docker-compose.yml` to follow another branch
+or check more or less often. `docker logs geo-game-helper-web-1` shows the
+builds. Stop it with `docker compose -f deploy/docker-compose.yml down`.
+While it runs, `npm run phone` cannot use port 4173.
+
 ## UK timetables
 
 UK games are the priority. Useful sources (check each licence; most are the
