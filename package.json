@@ -6,6 +6,7 @@
   "description": "Transit reachability and question solver for Jet Lag style hide and seek",
   "scripts": {
     "dev": "vite",
+    "phone": "node scripts/serve-phone.mjs",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
