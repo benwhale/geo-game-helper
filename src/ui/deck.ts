@@ -90,7 +90,16 @@ export function playNeeds(id: number, size: GameSize, others: number[]): { n: nu
   if (c.key === POWERUPS.duplicate) {
     const copy = others[0] !== undefined ? cardType(others[0]) : null;
     const inner = copy?.curse ? curseNeeds(copy, size) : null;
-    return { n: 1 + (inner?.n ?? 0), what: copy ? `the card to copy${inner ? `, then ${inner.what}` : ""}` : "the card to copy" };
+    // Time bonuses, Veto and Randomize can't be copied mid-round.
+    const copyable = (x: number) => {
+      const t = cardType(x);
+      return t.kind !== "time" && t.key !== POWERUPS.veto && t.key !== POWERUPS.randomize && t.key !== POWERUPS.duplicate;
+    };
+    return {
+      n: 1 + (inner?.n ?? 0),
+      what: copy ? `the card to copy${inner ? `, then ${inner.what}` : ""}` : "the card to copy",
+      filter: copy ? inner?.filter : copyable,
+    };
   }
   if (c.curse) return curseNeeds(c, size);
   return null;

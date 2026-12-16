@@ -168,6 +168,13 @@ function allowed(s: SimState, t: number, body: ActionBody): boolean {
   return step(s, { ...body, at: t, by: "hider", id: `bot-check-${t}` } as Action).error === null;
 }
 
+/** A small stable hash of a question id, for seeded per-question choices. */
+function hashId(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+
 /** The cheapest cards to give up, worst first. */
 const cheapest = (ids: number[], s: SimState) => [...ids].sort((a, b) => cardValue(a, s) - cardValue(b, s) || a - b);
 
@@ -194,8 +201,10 @@ export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: Menu
     } catch {
       answer = undefined;
     }
-    const revealing = answer !== undefined && isPositive(answer) && (q.category === "radar" || q.category === "matching" || q.category === "tentacles");
-    if (revealing) {
+    const big = q.category === "radar" || q.category === "matching" || q.category === "tentacles";
+    // Mostly on a revealing "yes", but sometimes on a "no" too, so a veto isn't a tell.
+    const odds = answer === undefined || !big ? 0 : isPositive(answer) ? 0.7 : 0.3;
+    if (rng(s.config.seed ^ hashId(q.id))() < odds) {
       const veto = ofKey(POWERUPS.veto);
       if (veto !== undefined) return [{ type: "veto", qid: q.id, card: veto }];
       const rnd = ofKey(POWERUPS.randomize);

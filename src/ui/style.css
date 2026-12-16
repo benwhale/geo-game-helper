@@ -376,7 +376,7 @@ button.gcard:hover:not(:disabled) { transform: translateY(-3px); background: var
 .gcard.curse .text, .gcard.curse .cost { order: 2; }
 .gcard.time .title { font-size: 28px; color: var(--kind); letter-spacing: -.02em; }
 .gcard .text {
-  padding: 4px 10px 8px; font-size: 12px; line-height: 1.35; color: var(--muted);
+  padding: 4px 10px 0; margin-bottom: 8px; font-size: 12px; line-height: 1.35; color: var(--muted);
   display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden;
 }
 .gcard .cost { margin: auto 8px 8px; padding: 5px 7px; border-radius: 8px; background: color-mix(in srgb, var(--kind) 8%, #fff); font-size: 11px; line-height: 1.3; }

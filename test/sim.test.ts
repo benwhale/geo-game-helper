@@ -599,14 +599,30 @@ describe("computer hider plays its cards", () => {
     expect(botCardPlays(s, ctx, t + 60, menu)).toEqual([]);
   });
 
-  it("vetoes a radar question that would give its zone away", () => {
+  it("vetoes most revealing questions, and some others so a veto isn't a tell", () => {
     const veto = id(POWERUPS.veto);
-    let s = seeking([veto]);
     const radar = menu.find((m) => m.category === "radar")!;
-    s = run(s, t1 + 10, { type: "ask", q: radar.make(feed.stations.find((x) => x.name === "Bravo")!, { id: "q1" }) }, "seeker").state;
-    const plays = botCardPlays(s, ctx, t1 + 20, menu);
-    expect(plays).toEqual([{ type: "veto", qid: "q1", card: veto }]);
-    expect(run(s, t1 + 20, plays[0]).error).toBeNull();
+    const bravo = feed.stations.find((x) => x.name === "Bravo")!;
+    const far = offset(ORIGIN, -50000, 0);
+    const count = (from: { lat: number; lon: number }) => {
+      let n = 0;
+      for (let k = 0; k < 40; k++) {
+        const s = run(seeking([veto]), t1 + 10, { type: "ask", q: radar.make(from, { id: `q${k}` }) }, "seeker").state;
+        const plays = botCardPlays(s, ctx, t1 + 20, menu);
+        if (plays.length) {
+          expect(plays).toEqual([{ type: "veto", qid: `q${k}`, card: veto }]);
+          expect(run(s, t1 + 20, plays[0]).error).toBeNull();
+          n++;
+        }
+      }
+      return n;
+    };
+    const yes = count(bravo);
+    const no = count(far);
+    expect(yes).toBeGreaterThan(18);
+    expect(yes).toBeLessThan(40);
+    expect(no).toBeGreaterThan(2);
+    expect(no).toBeLessThan(yes);
   });
 
   it("plays Draw 1, Expand 1 at once", () => {
