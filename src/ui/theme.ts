@@ -91,6 +91,12 @@ export const ICONS = {
   clock: svg('<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>'),
   gear: svg('<circle cx="12" cy="12" r="3"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/>'),
   close: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
+  camera: svg('<path d="M3.5 8.5a2 2 0 0 1 2-2h2l1.5-2h6l1.5 2h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><circle cx="12" cy="12.5" r="3.5"/>'),
+  hourglass: svg('<path d="M6.5 3.5h11M6.5 20.5h11"/><path d="M7.5 3.5c0 4.5 4.5 5.5 4.5 8.5s-4.5 4-4.5 8.5M16.5 3.5c0 4.5-4.5 5.5-4.5 8.5s4.5 4 4.5 8.5"/>'),
+  bolt: svg('<path d="M13.5 2.5 5 13.5h6l-1 8 8.5-11h-6z"/>'),
+  curse: svg('<path d="M12 12a1.6 1.6 0 1 1 1.6-1.6A3.2 3.2 0 0 1 10.4 13.6 4.8 4.8 0 0 1 8.8 8.8 6.4 6.4 0 0 1 15.2 6.4a8 8 0 0 1 0 12.8 9.6 9.6 0 0 1-11.2-6.4"/>'),
+  cards: svg('<rect x="3" y="6.5" width="11" height="15" rx="2"/><path d="M7.5 4.5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2h-2"/>'),
+  flag: svg('<path d="M5 21V4M5 4h11l-2 4 2 4H5"/>'),
 };
 
 /** The app's mark: a pin hiding inside a dashed search ring. */

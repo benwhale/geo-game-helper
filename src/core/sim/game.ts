@@ -105,7 +105,9 @@ export type ActionBody =
   | { type: "curseBonus"; card: number }
   | { type: "moveDone"; zone: SimZone }
   | { type: "endgame" }
-  | { type: "search"; pos: LatLon };
+  | { type: "search"; pos: LatLon }
+  /** The seekers stop the round without finding the hider. */
+  | { type: "giveUp" };
 
 export type Action = ActionBody & {
   /** Unique id, also the tie-break for ordering. */
@@ -153,7 +155,10 @@ export interface SimState {
   /** The next question asked at or after this time earns the hider nothing (Impressionable Consumer). */
   freeFrom: number | null;
   endgameAt?: number;
+  /** When the round ended: the hider was found, or the seekers gave up. */
   foundAt?: number;
+  /** The seekers gave up instead of finding the hider. */
+  gaveUp?: boolean;
   searches: { at: number; pos: LatLon; distM: number }[];
   log: LogEntry[];
   /** Actions the rules did not allow, with the reason (for debugging). */
@@ -696,6 +701,12 @@ function applyAction(s: SimState, a: Action): void {
       must(ph === "seeking", "Not in the seeking phase");
       s.endgameAt = t;
       log("Seekers are in the hiding zone and off transit: endgame! The hider must stay put.");
+      return;
+    case "giveUp":
+      must(ph === "seeking" || ph === "endgame", "The seekers can only give up while seeking");
+      s.foundAt = t;
+      s.gaveUp = true;
+      log("Seekers gave up. The hider wins the round.");
       return;
     case "search": {
       must(ph === "seeking" || ph === "endgame", "Nothing to search for yet");

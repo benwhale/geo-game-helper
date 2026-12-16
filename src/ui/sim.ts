@@ -7,8 +7,8 @@ import { formatDuration, formatTime } from "../core/gtfs";
 import { describeQuestion, MissingFeaturesError, type Question } from "../core/questions";
 import type { WalkOptions } from "../core/router";
 import { fetchWeather, thinPoints, WEATHER_METRICS } from "../core/weather";
-import { botActions, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
-import { cardText, MOVE_MIN, POWERUPS, type Category } from "../core/sim/cards";
+import { botActions, botCardPlays, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
+import { MOVE_MIN, POWERUPS, type Category } from "../core/sim/cards";
 import { curseText, sized } from "../core/sim/curses";
 import {
   activeCurses,
@@ -36,12 +36,14 @@ import {
 } from "../core/sim/game";
 import { CATEGORY_LABEL, questionMenu, randomReplacement, type MenuItem } from "../core/sim/menu";
 import { decodeGame, encodeGame, isSavedGame, mergeActions, type SavedGame, type SyncMessage } from "../core/sim/share";
-import { imageAsDataUrl, nearbyPhoto } from "../core/sim/photos";
+import { imageAsDataUrl, promptPhoto } from "../core/sim/photos";
+import { photoTarget, rollPhoto } from "../core/photo";
 import { describeTrip, planTrip, type Trip } from "../core/sim/travel";
 import type { CellLayer } from "./cellLayer";
 import { el, field, filePicker, options } from "./dom";
 import type { AppState } from "./main";
 import { loadJson, saveJson } from "./store";
+import { cardBack, cardFace, pile, playNeeds } from "./deck";
 import { categoryStyle, COLORS, icon, ICONS } from "./theme";
 
 /** What the simulator needs from the main app. */
@@ -85,6 +87,10 @@ export function createSim(host: SimHost) {
   let askTemplate = "";
   const selected = new Set<number>();
   let keepSel = new Set<number>();
+  /** The card tapped in the hand, shown full size with its buttons. */
+  let focus: number | null = null;
+  /** Draws already shown, so their cards flip in only once. */
+  const seenDraws = new Set<string>();
   /** Drained Brain being cast: the card played, and the questions picked so far by category. */
   let banPick: { card: number; as?: number; picks: Record<string, string> } | null = null;
   let photoDraft: PhotoAnswer = {};
@@ -312,6 +318,8 @@ export function createSim(host: SimHost) {
     // The computer hider.
     if (game.config.hider === "computer" && ctx && !busy) {
       for (const a of botActions(s, ctx, t)) if (dispatch(a, "hider")) break;
+      const menu = questionMenu(game.config.size, game.config.ruleset, app().sets, host.stationSetKey());
+      for (const a of botCardPlays(s, ctx, t, menu)) if (dispatch(a, "hider")) break;
       const q = openQuestion(s);
       if (q?.status === "pending" && t >= q.askedAt + BOT_ANSWER_DELAY_S) {
         if (q.question?.type === "weather") {
@@ -365,33 +373,53 @@ export function createSim(host: SimHost) {
     }
   }
 
-  async function answerPhotoForComputer(q: SimQuestion) {
-    if (!s || !game) return;
-    const pos = positionOf(s, "hider", now()).pos;
-    let photo: PhotoAnswer;
+  /**
+   * Find a photo that answers a photo question from where the hider is:
+   * one matching the prompt from Wikimedia Commons, or failing that any
+   * photo nearby. Expert Mode's random location rolls a spot first.
+   */
+  async function autoPhoto(q: SimQuestion, forComputer: boolean): Promise<PhotoAnswer> {
+    if (!s || !game) return {};
+    const prompt = q.photo ?? q.label;
+    let pos = positionOf(s, "hider", now()).pos;
+    let radius = game.config.zoneRadiusM;
+    let rolled = "";
+    if (/random location/i.test(prompt) && s.hider.zone) {
+      const roll = rollPhoto(game.config.zoneRadiusM);
+      pos = photoTarget(s.hider.zone, roll).stand;
+      radius = 150;
+      rolled = `Rolled ${roll.distanceFt} ft ${roll.direction} of the station, facing ${roll.facing}. `;
+    }
+    const who = forComputer ? "The computer can't take photos, so this" : "This";
     try {
       // Names of places around the hider: photos titled with them are passed over.
       const feed = app().feed;
       const avoid = feed ? feed.stations.filter((st) => haversine(st, pos) <= 3000).map((st) => st.name) : [];
       if (s.hider.zone) avoid.push(s.hider.zone.name);
-      const p = await nearbyPhoto(pos, game.config.zoneRadiusM, fetch, avoid);
+      const p = await promptPhoto(prompt, pos, radius, fetch, avoid);
       // Embed the image itself, re-encoded, so neither its address (which
       // holds the file name) nor its metadata reaches the seekers. If that
       // fails, send no image rather than the address.
       const raw = p ? await imageAsDataUrl(p.image) : null;
       const image = raw ? await reencodeImage(raw).catch(() => undefined) : undefined;
-      photo = p && image
-        ? {
-            image,
-            note: "The computer can't take photos: this is a geotagged photo from Wikimedia Commons near where it's hiding.",
-            credit: { title: p.title, url: p.page, author: p.author, license: p.license },
-          }
-        : p
-          ? { note: "The computer can't take photos, and it couldn't download a photo from near where it's hiding." }
-          : { note: "The computer can't take photos, and there are no geotagged photos near it on Wikimedia Commons." };
+      if (p && image)
+        return {
+          image,
+          note: `${rolled}${who} is a geotagged photo from Wikimedia Commons ${p.matched ? `that matches "${prompt}"` : `(none matched "${prompt}", so the nearest photo)`}, about ${formatDistance(p.distM)} from the hider.`,
+          credit: { title: p.title, url: p.page, author: p.author, license: p.license },
+        };
+      return {
+        note: p
+          ? `${rolled}Couldn't download a photo from near the hider.`
+          : `${rolled}There are no geotagged photos near the hider on Wikimedia Commons.`,
+      };
     } catch (e) {
-      photo = { note: `The computer couldn't fetch a nearby photo (${(e as Error).message}).` };
+      return { note: `${rolled}Couldn't fetch a nearby photo (${(e as Error).message}).` };
     }
+  }
+
+  async function answerPhotoForComputer(q: SimQuestion) {
+    const photo = await autoPhoto(q, true);
     dispatch({ type: "answer", qid: q.id, answer: null, photo }, "hider");
   }
 
@@ -896,6 +924,7 @@ export function createSim(host: SimHost) {
           )
         : null,
       cursesCard(true),
+      ph !== "hiding" ? tableCard(true) : null,
       el("h2", {}, "Ask a question"),
       askForm(),
       ph === "endgame"
@@ -915,8 +944,29 @@ export function createSim(host: SimHost) {
             ),
           )
         : null,
+      ph === "seeking" || ph === "endgame"
+        ? el(
+            "button",
+            {
+              class: "link",
+              style: "margin-top:8px",
+              onclick: () => {
+                if (Date.now() - giveUpArmed < 3000) {
+                  if (dispatch({ type: "giveUp" }, "seeker") === null) host.setStatus("Round over: the hider is revealed on the map.");
+                }
+                else {
+                  giveUpArmed = Date.now();
+                  host.setStatus("Press Give up again to end the round and reveal the hider.");
+                }
+              },
+            },
+            icon(ICONS.flag),
+            "Give up and reveal the hider",
+          )
+        : null,
     );
   }
+  let giveUpArmed = 0;
 
   function hiderAnswerCard(q: SimQuestion): HTMLElement {
     const t = now();
@@ -932,9 +982,29 @@ export function createSim(host: SimHost) {
         el(
           "div",
           { class: "muted" },
-          "Take the photo, or pick a view in Street View near your spot and save a screenshot. Then attach it here.",
+          "Playing for real? Take the photo and attach it. Playing virtually? Let the app find a matching photo from near your spot, or pick a view in Street View and attach a screenshot.",
         ),
-        el("a", { href: streetViewLink(pos), target: "_blank" }, "Open Street View at my spot"),
+        el(
+          "button",
+          {
+            class: "primary",
+            disabled: busy,
+            onclick: async () => {
+              busy = true;
+              host.render();
+              try {
+                photoDraft = await autoPhoto(q, false);
+                if (!photoDraft.image) host.setStatus(photoDraft.note ?? "No photo found", true);
+              } finally {
+                busy = false;
+                host.render();
+              }
+            },
+          },
+          icon(ICONS.camera),
+          busy ? "Finding a photo..." : "Find a photo for me",
+        ),
+        el("a", { href: streetViewLink(pos), target: "_blank", rel: "noopener noreferrer" }, "Open Street View at my spot"),
         filePicker({
           label: "Attach photo",
           accept: "image/*",
@@ -956,7 +1026,7 @@ export function createSim(host: SimHost) {
           value: photoDraft.note ?? "",
           onchange: (e: Event) => (photoDraft.note = (e.target as HTMLInputElement).value || undefined),
         }),
-        safeUrl(photoDraft.image, true) ? el("div", { class: "photo" }, el("img", { src: safeUrl(photoDraft.image, true), alt: "Preview" })) : null,
+        safeUrl(photoDraft.image, true) ? photoView(photoDraft) : null,
         el(
           "button",
           {
@@ -999,7 +1069,7 @@ export function createSim(host: SimHost) {
       el(
         "div",
         { class: "row", style: "margin-top:6px" },
-        el("button", { disabled: veto === undefined, onclick: () => dispatch({ type: "veto", qid: q.id, card: veto! }, "hider") }, "Veto"),
+        el("button", { disabled: veto === undefined, onclick: () => dispatch({ type: "veto", qid: q.id, card: veto! }, "hider") }, veto === undefined ? "Veto (no card)" : "Play Veto"),
         el(
           "button",
           {
@@ -1017,105 +1087,187 @@ export function createSim(host: SimHost) {
               dispatch({ type: "randomize", qid: q.id, card: rand!, replacement }, "hider");
             },
           },
-          "Randomize",
+          rand === undefined ? "Randomize (no card)" : "Play Randomize",
         ),
       ),
     );
     return el("div", { class: "card banner" }, ...parts.filter((x): x is HTMLElement => x !== null));
   }
 
+  /** The table: draw deck, discard pile and the hand's numbers. */
+  function tableCard(forSeeker: boolean): HTMLElement {
+    const size = game!.config.size;
+    const top = s!.discardPile[s!.discardPile.length - 1];
+    const hand = s!.hider.hand;
+    const secret = forSeeker && s!.foundAt === undefined;
+    return el(
+      "div",
+      { class: "table" },
+      pile("in the deck", s!.deck.length),
+      // The seekers don't see what the hider threw away until the round is over.
+      pile("discarded", s!.discardPile.length, top !== undefined && !secret ? cardFace(top, { size }) : undefined),
+      el(
+        "div",
+        { class: "info" },
+        el("strong", {}, secret ? `Hider holds ${hand.length} card${hand.length === 1 ? "" : "s"}` : `Hand ${hand.length} of ${s!.hider.maxHand}`),
+        secret
+          ? el("div", { class: "cards fan", "aria-hidden": "true" }, hand.map(() => cardBack()))
+          : el("div", { class: "muted" }, `Time bonus if found now: +${timeBonusMin(s!) + curseBonusMin(s!)} min`),
+      ),
+    );
+  }
+
   function handCard(): HTMLElement {
+    const size = game!.config.size;
     const hand = s!.hider.hand;
     const d = s!.hider.pendingDraws[0];
     const over = hand.length - s!.hider.maxHand;
-    for (const c of [...selected]) if (!hand.includes(c)) selected.delete(c);
-    const cardLi = (id: number, check: Set<number>, actions: HTMLElement[]) => {
-      const c = cardType(id);
-      return el(
-        "li",
-        { class: `cardrow ${c.kind}` },
-        el("input", {
-          type: "checkbox",
-          checked: check.has(id),
-          onchange: (e: Event) => ((e.target as HTMLInputElement).checked ? check.add(id) : check.delete(id)),
-        }),
-        el(
-          "div",
-          { style: "flex:1" },
-          el("div", { class: "kind" }, c.kind === "time" ? "Time bonus" : c.kind === "powerup" ? "Power-up" : "Curse"),
-          el("div", { style: "font-weight:600" }, c.kind === "time" ? `+${c.minutes![game!.config.size]} minutes` : c.name),
-          c.curse
-            ? el(
-                "div",
-                { class: "meta" },
-                curseText(c.curse, game!.config.size).text,
-                el("div", {}, el("strong", {}, "Casting cost: "), curseText(c.curse, game!.config.size).cost),
-              )
-            : el("div", { class: "meta" }, cardText(c, game!.config.size)),
-        ),
-        ...actions,
-      );
+    if (focus !== null && !hand.includes(focus)) focus = null;
+    for (const c of [...selected]) if (!hand.includes(c) || c === focus) selected.delete(c);
+    for (const c of [...keepSel]) if (!d?.cards.includes(c)) keepSel.delete(c);
+    const drawKey = d ? d.cards.join(",") : "";
+    const flip = !!d && !seenDraws.has(drawKey);
+    if (d) seenDraws.add(drawKey);
+    const focusNeeds = focus !== null ? playNeeds(focus, size, [...selected]) : null;
+
+    const onCard = (id: number) => {
+      if (focus === null || id === focus) {
+        focus = id === focus ? null : id;
+        selected.clear();
+      } else if (focusNeeds && focusNeeds.n > 0) {
+        if (selected.has(id)) selected.delete(id);
+        else selected.add(id);
+      } else {
+        focus = id;
+        selected.clear();
+      }
+      host.render();
     };
+    const badgeFor = (id: number) => {
+      if (!selected.has(id)) return undefined;
+      return cardType(focus!).key === POWERUPS.duplicate && [...selected][0] === id ? "Copy" : "Pay";
+    };
+
     return el(
       "div",
       {},
+      tableCard(false),
       d
         ? el(
             "div",
-            { class: "card banner" },
-            el("strong", {}, `You drew ${d.cards.length}: keep ${d.keep}`),
-            el("ul", { class: "list hand" }, d.cards.map((id) => cardLi(id, keepSel, []))),
+            { class: "card banner draw-reveal" },
+            el("strong", {}, `You drew ${d.cards.length} card${d.cards.length === 1 ? "" : "s"}`),
+            el("div", { class: "muted" }, d.keep === d.cards.length ? "Tap Keep to add them to your hand." : `Tap the ${d.keep === 1 ? "one" : d.keep} to keep. The rest go to the discard pile.`),
+            el(
+              "div",
+              { class: "cards" },
+              d.cards.map((id) =>
+                cardFace(id, {
+                  size,
+                  flip,
+                  selected: keepSel.has(id) || d.keep === d.cards.length,
+                  badge: keepSel.has(id) ? "Keep" : undefined,
+                  onclick: () => {
+                    if (keepSel.has(id)) keepSel.delete(id);
+                    else {
+                      if (keepSel.size >= d.keep) keepSel.delete([...keepSel][0]);
+                      keepSel.add(id);
+                    }
+                    host.render();
+                  },
+                }),
+              ),
+            ),
             el(
               "button",
               {
-                class: "primary",
+                class: "primary wide",
+                disabled: d.keep !== d.cards.length && keepSel.size !== d.keep,
                 onclick: () => {
-                  if (dispatch({ type: "keep", cards: [...keepSel].filter((c) => d.cards.includes(c)) }, "hider") === null) keepSel = new Set();
+                  const keep = d.keep === d.cards.length ? d.cards : [...keepSel];
+                  if (dispatch({ type: "keep", cards: keep }, "hider") === null) keepSel = new Set();
                 },
               },
-              "Keep ticked cards",
+              d.keep === d.cards.length ? "Keep" : `Keep ${keepSel.size} of ${d.keep}`,
             ),
           )
         : null,
       banPicker(),
-      el("h2", {}, `Your hand (${hand.length} of ${s!.hider.maxHand})`),
+      el("h2", {}, "Your hand"),
       over > 0 ? el("div", { class: "status error" }, `Over the limit: play or discard ${over}.`) : null,
-      el("div", { class: "muted" }, `Time bonus if found now: +${timeBonusMin(s!)} min. Tick other cards to choose what a Discard, a Duplicate or a curse's casting cost uses.${curseBonusMin(s!) ? ` Curse bonuses: +${curseBonusMin(s!)} min.` : ""}`),
+      curseBonusMin(s!) ? el("div", { class: "muted" }, `Curse bonuses so far: +${curseBonusMin(s!)} min.`) : null,
       hand.length
         ? el(
-            "ul",
-            { class: "list hand" },
-            hand.map((id) => {
-              const c = cardType(id);
-              const playable = c.kind === "curse" || (c.kind === "powerup" && c.key !== POWERUPS.veto && c.key !== POWERUPS.randomize);
-              return cardLi(id, selected, [
-                playable
-                  ? el(
-                      "button",
-                      {
-                        onclick: () => {
-                          const others = [...selected].filter((x) => x !== id);
-                          const dup = c.key === POWERUPS.duplicate;
-                          const as = dup ? others[0] : undefined;
-                          const effect = as !== undefined ? cardType(as) : c;
-                          if (effect.key === "curse-drained-brain") {
-                            banPick = { card: id, as, picks: {} };
-                            return host.render();
-                          }
-                          const body: ActionBody = dup
-                            ? { type: "play", card: id, as, discard: others.slice(1) }
-                            : { type: "play", card: id, discard: others };
-                          if (dispatch(body, "hider") === null) selected.clear();
-                        },
-                      },
-                      c.kind === "curse" ? "Cast" : "Play",
-                    )
-                  : el("span"),
-                el("button", { class: "link", title: "Discard", "aria-label": "Discard", onclick: () => dispatch({ type: "discard", cards: [id] }, "hider") }, icon(ICONS.close)),
-              ]);
-            }),
+            "div",
+            { class: "cards" },
+            hand.map((id) =>
+              cardFace(id, {
+                size,
+                selected: id === focus || selected.has(id),
+                badge: id === focus ? "Chosen" : badgeFor(id),
+                dim: focusNeeds?.filter !== undefined && id !== focus && !focusNeeds.filter(id),
+                onclick: () => onCard(id),
+              }),
+            ),
           )
         : el("div", { class: "muted" }, "No cards yet. You draw after answering questions."),
+      focus !== null ? cardTray(focus) : hand.length ? el("div", { class: "muted" }, "Tap a card to read it, play it or discard it.") : null,
+    );
+  }
+
+  /** The chosen card, full size, with what playing it needs and the buttons. */
+  function cardTray(id: number): HTMLElement {
+    const size = game!.config.size;
+    const c = cardType(id);
+    const others = [...selected];
+    const needs = playNeeds(id, size, others);
+    const onQuestion = c.key === POWERUPS.veto || c.key === POWERUPS.randomize;
+    const playable = c.kind === "curse" || (c.kind === "powerup" && !onQuestion);
+    const ready = !needs || others.length >= needs.n;
+    const play = () => {
+      const dup = c.key === POWERUPS.duplicate;
+      const as = dup ? others[0] : undefined;
+      const effect = as !== undefined ? cardType(as) : c;
+      if (effect.key === "curse-drained-brain") {
+        banPick = { card: id, as, picks: {} };
+        return host.render();
+      }
+      const body: ActionBody = dup ? { type: "play", card: id, as, discard: others.slice(1) } : { type: "play", card: id, discard: others };
+      if (dispatch(body, "hider") === null) {
+        selected.clear();
+        focus = null;
+      }
+    };
+    return el(
+      "div",
+      { class: "tray" },
+      cardFace(id, { size, full: true }),
+      c.kind === "time"
+        ? el("div", { class: "hint" }, "Keep it: its minutes count only while it's in your hand.")
+        : onQuestion
+          ? el("div", { class: "hint" }, "Play it on a question: the buttons appear when the seekers ask one.")
+          : needs && needs.n > 0
+            ? el("div", { class: "hint" }, `Tap ${needs.what} in your hand above (${Math.min(others.length, needs.n)} of ${needs.n}).`)
+            : needs
+              ? el("div", { class: "hint" }, needs.what)
+              : c.curse?.cost.kind === "discardHand"
+                ? el("div", { class: "hint" }, "Casting it discards the rest of your hand.")
+                : null,
+      el(
+        "div",
+        { class: "row" },
+        playable ? el("button", { class: "primary", disabled: !ready, onclick: play }, c.kind === "curse" ? "Cast curse" : "Play card") : null,
+        el(
+          "button",
+          {
+            onclick: () => {
+              if (dispatch({ type: "discard", cards: [id] }, "hider") === null) focus = null;
+            },
+          },
+          "Discard",
+        ),
+        el("button", { class: "link", onclick: () => ((focus = null), selected.clear(), host.render()) }, "Close"),
+      ),
     );
   }
 
@@ -1219,17 +1371,40 @@ export function createSim(host: SimHost) {
     if (s?.foundAt === undefined) return null;
     const hidden = hiddenSeconds(s, s.foundAt);
     const bonus = timeBonusMin(s) + curseBonusMin(s);
+    const size = game!.config.size;
     return el(
       "div",
-      { class: "card banner" },
-      el("strong", {}, `Found at ${formatTime(s.foundAt)}`),
+      { class: "card banner result-hero" },
+      el("div", { class: "big" }, s.gaveUp ? "The seekers gave up" : `Found at ${formatTime(s.foundAt)}`),
+      el("div", { class: "big", style: "color:var(--accent)" }, formatDuration(hidden + bonus * 60)),
       el(
         "div",
-        {},
-        `Hidden for ${formatDuration(hidden)}, plus ${bonus} min of time bonuses${curseBonusMin(s) ? ` (${curseBonusMin(s)} from curses)` : ""}: ${formatDuration(hidden + bonus * 60)} in total.`,
+        { class: "muted" },
+        `Hidden for ${formatDuration(hidden)}, plus ${bonus} min of bonuses${curseBonusMin(s) ? ` (${curseBonusMin(s)} from curses)` : ""}.` +
+          (s.hider.zone ? ` The zone was ${s.hider.zone.name}.` : ""),
       ),
-      s.hider.zone ? el("div", { class: "muted" }, `The zone was ${s.hider.zone.name}.`) : null,
+      s.hider.hand.length
+        ? el("div", {}, el("div", { class: "muted" }, "The hider's hand:"), el("div", { class: "cards" }, s.hider.hand.map((id) => cardFace(id, { size, flip: true }))))
+        : null,
+      el(
+        "div",
+        { class: "row", style: "justify-content:center;margin-top:10px" },
+        el("button", { class: "primary", onclick: () => playAgain() }, "Play again"),
+      ),
     );
+  }
+
+  /** A fresh round with the same setup and the same kind of hider. */
+  function playAgain() {
+    if (!game) return;
+    newHider = game.config.hider;
+    game = null;
+    s = null;
+    focus = null;
+    selected.clear();
+    keepSel = new Set();
+    save();
+    startGame();
   }
 
   function logCard(): HTMLElement {

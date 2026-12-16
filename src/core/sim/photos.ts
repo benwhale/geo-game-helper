@@ -1,10 +1,11 @@
 import { haversine, type LatLon } from "../geo";
 
 /**
- * The computer hider can't take photos, so it answers photo questions with
- * a nearby geotagged photo on Wikimedia Commons (free, no key, CORS allowed
- * with origin=*). It's a stand-in for "what it looks like around the
- * hider", not an answer to the exact prompt.
+ * In a virtual game nobody can take a real photo, so photo questions are
+ * answered with a geotagged photo from Wikimedia Commons (free, no key,
+ * CORS allowed with origin=*; it also holds the Geograph Britain and
+ * Ireland collection, so most of the UK is covered). It looks for one that
+ * matches the prompt near the hider first, then any photo nearby.
  *
  * Commons titles usually name the place ("Old Trafford, trams"), which
  * would give the hider away, so photos whose title names a nearby place
@@ -62,50 +63,50 @@ const stripHtml = (s: unknown) =>
         .trim()
     : "";
 
-export async function nearbyPhoto(
+type ApiPages = Record<
+  string,
+  {
+    title: string;
+    index?: number;
+    coordinates?: { lat: number; lon: number }[];
+    imageinfo?: {
+      thumburl?: string;
+      descriptionurl?: string;
+      extmetadata?: Record<string, { value?: unknown }>;
+    }[];
+  }
+>;
+
+const IMAGE_PROPS = {
+  prop: "imageinfo|coordinates",
+  iiprop: "url|extmetadata",
+  iiextmetadatafilter: "Artist|LicenseShortName",
+  iiurlwidth: "640",
+  format: "json",
+  origin: "*",
+};
+
+/** Ask Commons and turn the pages into photos, sorted: not naming the place first, then nearest. */
+async function queryPhotos(
+  params: Record<string, string>,
   pos: LatLon,
-  radiusM: number,
-  fetchImpl: typeof fetch = fetch,
-  avoidNames: string[] = [],
-): Promise<NearbyPhoto | null> {
-  const params = new URLSearchParams({
-    action: "query",
-    generator: "geosearch",
-    ggscoord: `${pos.lat.toFixed(5)}|${pos.lon.toFixed(5)}`,
-    ggsradius: String(Math.max(10, Math.min(10000, Math.round(radiusM)))),
-    ggsnamespace: "6",
-    ggslimit: "30",
-    prop: "imageinfo|coordinates",
-    iiprop: "url|extmetadata",
-    iiextmetadatafilter: "Artist|LicenseShortName",
-    iiurlwidth: "640",
-    format: "json",
-    origin: "*",
-  });
-  const res = await fetchImpl(`${API}?${params}`);
+  fetchImpl: typeof fetch,
+  avoidNames: string[],
+  maxDistM = Infinity,
+): Promise<NearbyPhoto[]> {
+  const res = await fetchImpl(`${API}?${new URLSearchParams({ ...params, ...IMAGE_PROPS })}`);
   if (!res.ok) throw new Error(`Wikimedia Commons returned ${res.status}`);
-  const json = (await res.json()) as {
-    query?: {
-      pages?: Record<
-        string,
-        {
-          title: string;
-          coordinates?: { lat: number; lon: number }[];
-          imageinfo?: {
-            thumburl?: string;
-            descriptionurl?: string;
-            extmetadata?: Record<string, { value?: unknown }>;
-          }[];
-        }
-      >;
-    };
-  };
+  const json = (await res.json()) as { query?: { pages?: ApiPages }; error?: { info?: string } };
+  // Busy search comes back as 200 with an error body.
+  if (json.error) throw new Error(json.error.info ?? "Wikimedia Commons error");
   const words = placeWords(avoidNames);
   const found: NearbyPhoto[] = [];
   for (const p of Object.values(json.query?.pages ?? {})) {
     const info = p.imageinfo?.[0];
     const c = p.coordinates?.[0];
     if (!info?.thumburl || !c || !/\.(jpe?g|png|webp)$/i.test(p.title)) continue;
+    const distM = haversine(pos, c);
+    if (distM > maxDistM) continue;
     const title = p.title.replace(/^File:/, "");
     found.push({
       image: info.thumburl,
@@ -113,12 +114,101 @@ export async function nearbyPhoto(
       page: info.descriptionurl ?? "",
       author: stripHtml(info.extmetadata?.Artist?.value).slice(0, 120) || "unknown author",
       license: stripHtml(info.extmetadata?.LicenseShortName?.value).slice(0, 40),
-      distM: haversine(pos, c),
+      distM,
       namesPlace: titleNamesPlace(title, words),
     });
   }
-  found.sort((a, b) => Number(a.namesPlace) - Number(b.namesPlace) || a.distM - b.distM);
+  return found.sort((a, b) => Number(a.namesPlace) - Number(b.namesPlace) || a.distM - b.distM);
+}
+
+export async function nearbyPhoto(
+  pos: LatLon,
+  radiusM: number,
+  fetchImpl: typeof fetch = fetch,
+  avoidNames: string[] = [],
+): Promise<NearbyPhoto | null> {
+  const found = await queryPhotos(
+    {
+      action: "query",
+      generator: "geosearch",
+      ggscoord: `${pos.lat.toFixed(5)}|${pos.lon.toFixed(5)}`,
+      ggsradius: String(Math.max(10, Math.min(10000, Math.round(radiusM)))),
+      ggsnamespace: "6",
+      ggslimit: "30",
+    },
+    pos,
+    fetchImpl,
+    avoidNames,
+  );
   return found[0] ?? null;
+}
+
+/**
+ * Search words for each photo prompt, so a "Train platform" question gets a
+ * platform rather than whatever happens to be nearest. Null means any
+ * nearby photo will do (a selfie can't be faked).
+ */
+const PROMPT_TERMS: [RegExp, string | null][] = [
+  [/selfie/i, null],
+  [/random location/i, null],
+  [/tree/i, "tree"],
+  [/sky/i, "sky"],
+  [/mountain/i, "hill"],
+  [/station building/i, "railway station building"],
+  [/platform/i, "railway platform"],
+  [/inland body of water/i, "lake"],
+  [/coastal body of water/i, "sea coast"],
+  [/street|path/i, "street"],
+  [/tallest structure/i, "tower"],
+  [/buildings?/i, "building"],
+  [/restaurant/i, "restaurant interior"],
+  [/park/i, "park"],
+  [/grocery|supermarket/i, "supermarket"],
+  [/worship/i, "church"],
+];
+
+export function photoSearchTerms(prompt: string): string | null {
+  for (const [re, terms] of PROMPT_TERMS) if (re.test(prompt)) return terms;
+  return null;
+}
+
+/**
+ * A photo that answers a photo question for someone at pos: first one
+ * matching the prompt within radiusM (Commons full-text search with
+ * nearcoord), then any geotagged photo nearby.
+ */
+export async function promptPhoto(
+  prompt: string,
+  pos: LatLon,
+  radiusM: number,
+  fetchImpl: typeof fetch = fetch,
+  avoidNames: string[] = [],
+): Promise<(NearbyPhoto & { matched: boolean }) | null> {
+  const terms = photoSearchTerms(prompt);
+  if (terms) {
+    // nearcoord takes whole metres or km ("0.5km" doesn't parse).
+    const m = Math.round(Math.max(100, Math.min(10000, radiusM)));
+    try {
+      const found = await queryPhotos(
+        {
+          action: "query",
+          generator: "search",
+          gsrsearch: `${terms} filetype:bitmap nearcoord:${m}m,${pos.lat.toFixed(5)},${pos.lon.toFixed(5)}`,
+          gsrnamespace: "6",
+          gsrlimit: "30",
+        },
+        pos,
+        fetchImpl,
+        avoidNames,
+        radiusM * 1.1,
+      );
+      if (found[0]) return { ...found[0], matched: true };
+    } catch {
+      // Search can be busy: fall back to the plain nearby list.
+    }
+  }
+  const near = await nearbyPhoto(pos, radiusM, fetchImpl, avoidNames);
+  return near ? { ...near, matched: false } : null;
 }
 
 /**
