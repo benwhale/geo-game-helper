@@ -125,13 +125,35 @@ game clock you can pause, speed up (up to 60x) or skip forward.
 
 * **Against the computer:** it picks one of the harder zones it can reach,
   rides there, hides somewhere in the zone and answers every question
-  truthfully about 90 game seconds after you ask. It can't take photos,
-  so photo questions get the nearest geotagged photo on Wikimedia Commons.
+  truthfully about 90 game seconds after you ask. It plays its cards too:
+  it vetoes or randomizes a question whose "yes" would give a lot away,
+  casts a curse at most every 15 game minutes once you've been seeking
+  for 10, plays Draw 1, Expand 1 and Discard / Draw, and keeps curses over
+  small time bonuses. It never plays Move.
 * **Against a person:** pick "A person" as the hider. Open the page in a
   second tab or window and it joins the same game live; one side plays
   Hider and the other Seekers (or play both yourself with "Both"). The
-  hider gets the true answer worked out for them and sends it. For
-  photos they can take one or pick a view in Street View and attach it.
+  hider gets the true answer worked out for them and sends it.
+* **Photos, automatically:** photo questions are answered with a real
+  geotagged photo from Wikimedia Commons (which includes the Geograph
+  Britain and Ireland collection, so most of the UK is covered). The app
+  searches for one matching the prompt ("Train platform", "A tree",
+  "Place of worship"...) within the hiding zone, and falls back to the
+  nearest photo of anything. The computer hider does this by itself; a
+  person hiding virtually presses **Find a photo for me** (or attaches
+  their own photo or a Street View screenshot). Expert Mode's random
+  location rolls the spot first. Titles and links, which often name the
+  place, stay hidden until the round ends.
+* **The card deck:** the hider's cards are drawn as cards: the draw deck
+  and discard pile on a table, new draws flipping over for you to tap the
+  ones to keep, and the hand as a grid. Tap a card to read it in full and
+  play, cast or discard it; when it needs other cards (a Discard, a
+  Duplicate, a curse's casting cost) tap those too. Seekers see how many
+  cards the hider holds, and the whole hand is revealed at the end.
+* **Ending:** the round ends when you find the hider, or when the seekers
+  press **Give up and reveal the hider** (twice). The result shows the
+  hider's total time with bonuses and their final hand, and **Play again**
+  starts a new round with the same setup.
 * **Travel:** "Travel to..." plans the fastest timetable journey to where
   you click and moves you along it as the clock runs. "I'm here" and
   "GPS" set your position directly, for playing in the real world.

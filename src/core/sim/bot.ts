@@ -4,8 +4,22 @@ import type { FeatureSet } from "../features";
 import { haversine, offset, type LatLon } from "../geo";
 import type { Timetable } from "../gtfs";
 import { answerFor, type Question } from "../questions";
-import { cardType, hideEnd, openQuestion, positionOf, type ActionBody, type SimState, type SimZone } from "./game";
-import { POWERUPS, rng } from "./cards";
+import {
+  cardType,
+  hideEnd,
+  isPositive,
+  openQuestion,
+  phase,
+  positionOf,
+  step,
+  type Action,
+  type ActionBody,
+  type SimState,
+  type SimZone,
+} from "./game";
+import { POWERUPS, rng, type Category } from "./cards";
+import type { CurseInfo } from "./curses";
+import { randomReplacement, type MenuItem } from "./menu";
 import { planTrip } from "./travel";
 
 /**
@@ -27,9 +41,14 @@ function difficultyRank(d: ZoneDifficulty): number {
 }
 
 /** Choose a zone: random among the hardest third, seeded so replays agree. */
-export function chooseZone(ctx: BotContext, seed: number): Zone | undefined {
+export function chooseZone(ctx: BotContext, seed: number, origin?: LatLon, minDistM = 0): Zone | undefined {
   if (!ctx.zones.length) return undefined;
-  const idx = ctx.zones.map((_, i) => i);
+  let idx = ctx.zones.map((_, i) => i);
+  // Not right where the seekers start (they'd be in the zone at once), unless that's all there is.
+  if (origin) {
+    const away = idx.filter((i) => haversine(ctx.zones[i], origin) > minDistM);
+    if (away.length) idx = away;
+  }
   if (ctx.difficulty) idx.sort((a, b) => difficultyRank(ctx.difficulty![b]) - difficultyRank(ctx.difficulty![a]));
   const top = idx.slice(0, Math.max(1, Math.ceil(idx.length / 3)));
   return ctx.zones[top[Math.floor(rng(seed ^ 0x5eed)() * top.length)]];
@@ -37,7 +56,7 @@ export function chooseZone(ctx: BotContext, seed: number): Zone | undefined {
 
 /** The opening move: the trip to a spot in the chosen zone. */
 export function planHide(s: SimState, ctx: BotContext): ActionBody | null {
-  const zone = chooseZone(ctx, s.config.seed);
+  const zone = chooseZone(ctx, s.config.seed, s.config.origin, 2 * s.config.zoneRadiusM);
   if (!zone) return null;
   const rand = rng(s.config.seed ^ 0xb0b);
   const ang = rand() * 2 * Math.PI;
@@ -68,8 +87,9 @@ function cardValue(id: number, s: SimState): number {
   const c = cardType(id);
   if (c.kind === "time") return c.minutes![s.config.size];
   if (c.key === POWERUPS.duplicate) return 8;
-  if (c.key === POWERUPS.veto) return 3;
-  return c.kind === "curse" ? 0 : 1;
+  if (c.key === POWERUPS.veto || c.key === POWERUPS.randomize) return 3;
+  // Curses are worth keeping over small time bonuses: the computer casts them.
+  return c.kind === "curse" ? 5 : 1;
 }
 
 export function bestCards(ids: number[], n: number, s: SimState): number[] {
@@ -137,3 +157,143 @@ export function botActions(s: SimState, ctx: BotContext, t: number): ActionBody[
   return out;
 }
 
+
+// ------------------------------------------------------------ playing cards
+
+/** Game seconds the computer waits between curses, so the seekers get some peace. */
+export const BOT_CURSE_GAP_S = 15 * 60;
+
+/** True when the action would pass the rules right now. */
+function allowed(s: SimState, t: number, body: ActionBody): boolean {
+  return step(s, { ...body, at: t, by: "hider", id: `bot-check-${t}` } as Action).error === null;
+}
+
+/** A small stable hash of a question id, for seeded per-question choices. */
+function hashId(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+
+/** The cheapest cards to give up, worst first. */
+const cheapest = (ids: number[], s: SimState) => [...ids].sort((a, b) => cardValue(a, s) - cardValue(b, s) || a - b);
+
+/**
+ * The cards the computer hider plays by itself: it vetoes or randomizes a
+ * question that would give a lot away, casts a curse now and then once the
+ * seekers are seeking, cycles weak cards with Discard / Draw and plays Draw
+ * 1, Expand 1 straight away. It never plays Move. `menu` is the seekers'
+ * question menu, used for Randomize and the Drained Brain bans.
+ */
+export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: MenuItem[] = []): ActionBody[] {
+  if (s.foundAt !== undefined || s.hider.pendingDraws.length) return [];
+  const ph = phase(s, t);
+  const hand = s.hider.hand;
+  const ofKey = (key: string) => hand.find((c) => cardType(c).key === key);
+  const rand = rng(s.config.seed ^ Math.floor(t / 60));
+
+  // A question waiting for an answer: veto or randomize it if a "yes" would narrow things a lot.
+  const q = openQuestion(s);
+  if (q?.status === "pending" && q.question && q.question.type !== "weather") {
+    let answer: string | null | undefined;
+    try {
+      answer = computeAnswer(s, q.question, t, ctx.sets);
+    } catch {
+      answer = undefined;
+    }
+    const big = q.category === "radar" || q.category === "matching" || q.category === "tentacles";
+    // Mostly on a revealing "yes", but sometimes on a "no" too, so a veto isn't a tell.
+    const odds = answer === undefined || !big ? 0 : isPositive(answer) ? 0.7 : 0.3;
+    if (rng(s.config.seed ^ hashId(q.id))() < odds) {
+      const veto = ofKey(POWERUPS.veto);
+      if (veto !== undefined) return [{ type: "veto", qid: q.id, card: veto }];
+      const rnd = ofKey(POWERUPS.randomize);
+      const m = rnd !== undefined ? randomReplacement(menu, s.asked, q, rand) : undefined;
+      if (rnd !== undefined && m) {
+        const from = "seeker" in q.question ? q.question.seeker : positionOf(s, "seeker", q.askedAt).pos;
+        return [{ type: "randomize", qid: q.id, card: rnd, replacement: m.make(from, { id: `${q.id}-r` }) }];
+      }
+    }
+  }
+
+  // Draw 1, Expand 1 is always worth playing.
+  const expand = ofKey(POWERUPS.expand);
+  if (expand !== undefined) return [{ type: "play", card: expand }];
+
+  // Discard / Draw when there are weak cards to swap.
+  for (const [key, n] of [
+    [POWERUPS.discard2, 2],
+    [POWERUPS.discard1, 1],
+  ] as const) {
+    const card = ofKey(key);
+    if (card === undefined) continue;
+    const weak = cheapest(
+      hand.filter((c) => c !== card && cardValue(c, s) <= 2 && cardType(c).kind !== "curse"),
+      s,
+    );
+    if (weak.length >= n) return [{ type: "play", card, discard: weak.slice(0, n) }];
+  }
+
+  // A curse, at most one every BOT_CURSE_GAP_S, once the seekers have had a few minutes.
+  if ((ph === "seeking" || ph === "endgame") && t >= hideEnd(s.config) + 10 * 60) {
+    const last = s.curses.reduce((m, c) => Math.max(m, c.castAt), -Infinity);
+    if (t - last < BOT_CURSE_GAP_S) return [];
+    for (const card of hand) {
+      const info = cardType(card).curse;
+      if (!info) continue;
+      const others = hand.filter((c) => c !== card);
+      const body = curseCast(s, card, info, others, menu);
+      if (body && allowed(s, t, body)) return [body];
+    }
+  }
+  return [];
+}
+
+/** The play action for casting a curse, paying its cost with the weakest cards, or null. */
+function curseCast(s: SimState, card: number, info: CurseInfo, others: number[], menu: MenuItem[]): ActionBody | null {
+  const cost = info.cost;
+  const cheap = cheapest(others, s);
+  let discard: number[] = [];
+  switch (cost.kind) {
+    case "discard":
+      if (cheap.length < cost.n) return null;
+      discard = cheap.slice(0, cost.n);
+      // Don't throw away a big time bonus (or another curse) for a curse.
+      if (discard.some((c) => cardValue(c, s) >= 5)) return null;
+      break;
+    case "discardPowerup": {
+      const p = cheap.find((c) => cardType(c).kind === "powerup" && cardType(c).key !== POWERUPS.duplicate);
+      if (p === undefined) return null;
+      discard = [p];
+      break;
+    }
+    case "discardTimeBonus": {
+      const p = cheap.find((c) => cardType(c).kind === "time");
+      if (p === undefined) return null;
+      discard = [p];
+      break;
+    }
+    case "discardHand":
+      // Only worth it with little to lose.
+      if (others.reduce((a, c) => a + cardValue(c, s), 0) > 6) return null;
+      break;
+    default:
+      break;
+  }
+  if (info.key === "curse-drained-brain") {
+    const open = openQuestion(s);
+    const cat = (c: string) => (c === "transit-line" ? "matching" : c);
+    const seen = new Set<string>();
+    const ban: { template: string; category: Category; label: string }[] = [];
+    for (const m of menu) {
+      if (ban.length === 3) break;
+      if (s.asked.includes(m.template) || m.template === open?.template || s.banned.some((b) => b.template === m.template)) continue;
+      if (seen.has(cat(m.category))) continue;
+      seen.add(cat(m.category));
+      ban.push({ template: m.template, category: m.category, label: m.label });
+    }
+    if (ban.length < 3) return null;
+    return { type: "play", card, ban };
+  }
+  return { type: "play", card, discard };
+}

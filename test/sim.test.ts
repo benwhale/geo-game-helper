@@ -22,7 +22,7 @@ import {
   type ActionBody,
   type SimConfig,
 } from "../src/core/sim/game";
-import { botActions, type BotContext } from "../src/core/sim/bot";
+import { botActions, botCardPlays, type BotContext } from "../src/core/sim/bot";
 import { questionMenu, randomReplacement } from "../src/core/sim/menu";
 import { encodeGame, decodeGame } from "../src/core/sim/share";
 import { CURSES, curseText } from "../src/core/sim/curses";
@@ -558,5 +558,142 @@ describe("curses", () => {
     s = run(s, t1 + 10, { type: "play", card: spotty, discard: [tb] }).state;
     const c = activeCurses(s, t1 + 10)[0];
     expect(["matching", "measuring", "radar", "thermometer", "photo"]).toContain(c.disabled);
+  });
+});
+
+describe("computer hider plays its cards", () => {
+  const t1 = hideEnd(config);
+  const deck = fullDeck();
+  const id = (key: string, nth = 0) => deck.filter((c) => c.key === key)[nth].id;
+  const ctx: BotContext = { tt, sets, zones: zones(), difficulty: null };
+  const menu = questionMenu("small", "standard", sets, "station");
+  let n = 0;
+  const run = (s: SimState, at: number, body: ActionBody, by: Action["by"] = "hider") =>
+    step(s, { ...body, at, by, id: `b${String(n++).padStart(4, "0")}` } as Action);
+
+  function seeking(hand: number[]): SimState {
+    const g = game({ ...config, hider: "computer" });
+    const station = feed.stations.find((x) => x.name === "Bravo")!;
+    g.act(START + 60, { type: "place", who: "hider", pos: station }, "hider");
+    g.act(t1, { type: "lockZone", zone: { station: 1, name: "Bravo", lat: station.lat, lon: station.lon } }, "hider");
+    const s = g.state();
+    s.hider.hand = [...hand];
+    s.deck = s.deck.filter((c) => !hand.includes(c));
+    return s;
+  }
+
+  it("casts a curse with the weakest card as its cost, then waits before the next", () => {
+    const right = id("curse-right-turn");
+    const small = id("time-1");
+    const big = id("time-5");
+    let s = seeking([right, big, small]);
+    // Not in the first ten minutes of seeking.
+    expect(botCardPlays(s, ctx, t1 + 60, menu)).toEqual([]);
+    const t = t1 + 11 * 60;
+    const plays = botCardPlays(s, ctx, t, menu);
+    expect(plays).toEqual([{ type: "play", card: right, discard: [small] }]);
+    s = run(s, t, plays[0]).state;
+    expect(activeCurses(s, t + 1).map((c) => c.key)).toEqual(["curse-right-turn"]);
+    expect(s.hider.hand).toEqual([big]);
+    s.hider.hand.push(id("curse-zoologist"));
+    expect(botCardPlays(s, ctx, t + 60, menu)).toEqual([]);
+  });
+
+  it("vetoes most revealing questions, and some others so a veto isn't a tell", () => {
+    const veto = id(POWERUPS.veto);
+    const radar = menu.find((m) => m.category === "radar")!;
+    const bravo = feed.stations.find((x) => x.name === "Bravo")!;
+    const far = offset(ORIGIN, -50000, 0);
+    const count = (from: { lat: number; lon: number }) => {
+      let n = 0;
+      for (let k = 0; k < 40; k++) {
+        const s = run(seeking([veto]), t1 + 10, { type: "ask", q: radar.make(from, { id: `q${k}` }) }, "seeker").state;
+        const plays = botCardPlays(s, ctx, t1 + 20, menu);
+        if (plays.length) {
+          expect(plays).toEqual([{ type: "veto", qid: `q${k}`, card: veto }]);
+          expect(run(s, t1 + 20, plays[0]).error).toBeNull();
+          n++;
+        }
+      }
+      return n;
+    };
+    const yes = count(bravo);
+    const no = count(far);
+    expect(yes).toBeGreaterThan(18);
+    expect(yes).toBeLessThan(40);
+    expect(no).toBeGreaterThan(2);
+    expect(no).toBeLessThan(yes);
+  });
+
+  it("plays Draw 1, Expand 1 at once", () => {
+    const ex = id(POWERUPS.expand);
+    const s = seeking([ex]);
+    const plays = botCardPlays(s, ctx, t1 + 5, menu);
+    expect(plays).toEqual([{ type: "play", card: ex }]);
+    const after = run(s, t1 + 5, plays[0]).state;
+    expect(after.hider.maxHand).toBe(7);
+    expect(after.hider.hand).toHaveLength(1);
+  });
+
+  it("lets the seekers give up, which ends the round", () => {
+    const s = seeking([]);
+    expect(run(s, START + 60, { type: "giveUp" }, "seeker").error).not.toBeNull();
+    const r = run(s, t1 + 600, { type: "giveUp" }, "seeker");
+    expect(r.error).toBeNull();
+    expect(r.state.gaveUp).toBe(true);
+    expect(phase(r.state, t1 + 700)).toBe("found");
+    expect(hiddenSeconds(r.state, t1 + 9999)).toBe(600);
+  });
+});
+
+describe("automatic photos", () => {
+  it("maps prompts to search words", async () => {
+    const { photoSearchTerms } = await import("../src/core/sim/photos");
+    expect(photoSearchTerms("Train platform")).toBe("railway platform");
+    expect(photoSearchTerms("A tree")).toBe("tree");
+    expect(photoSearchTerms("Place of worship")).toBe("church");
+    expect(photoSearchTerms("The train station building")).toBe("railway station building");
+    expect(photoSearchTerms("You (a selfie)")).toBeNull();
+  });
+
+  it("searches for the prompt near the hider, then falls back to the nearest photo", async () => {
+    const { promptPhoto } = await import("../src/core/sim/photos");
+    const near = offset(ORIGIN, 80, 0);
+    const urls: string[] = [];
+    const page = (title: string, at: { lat: number; lon: number }) => ({
+      title,
+      coordinates: [at],
+      imageinfo: [{ thumburl: `${title}.jpg`, descriptionurl: title }],
+    });
+    const fake = (searchHits: object) =>
+      (async (u: string) => {
+        urls.push(u);
+        const isSearch = new URL(u).searchParams.get("generator") === "search";
+        const pages = isSearch ? searchHits : { 1: page("File:Anything.jpg", near) };
+        return { ok: true, json: async () => ({ query: { pages } }) };
+      }) as unknown as typeof fetch;
+
+    const hit = await promptPhoto("A tree", ORIGIN, 400, fake({ 1: page("File:Oak.jpg", near) }));
+    expect(hit?.title).toBe("Oak.jpg");
+    expect(hit?.matched).toBe(true);
+    const q = new URL(urls[0]).searchParams.get("gsrsearch")!;
+    expect(q).toMatch(/^tree filetype:bitmap nearcoord:400m,51\.5/);
+
+    // A match too far away doesn't count; nor does an empty search.
+    const far = offset(ORIGIN, 5000, 0);
+    const miss = await promptPhoto("A tree", ORIGIN, 400, fake({ 1: page("File:FarOak.jpg", far) }));
+    expect(miss?.title).toBe("Anything.jpg");
+    expect(miss?.matched).toBe(false);
+  });
+});
+
+describe("computer hider's zone", () => {
+  it("doesn't hide where the seekers start", async () => {
+    const { chooseZone } = await import("../src/core/sim/bot");
+    const ctx: BotContext = { tt, sets, zones: zones(), difficulty: null };
+    for (let seed = 0; seed < 20; seed++) {
+      const z = chooseZone(ctx, seed, ORIGIN, 800)!;
+      expect(haversine(z, ORIGIN)).toBeGreaterThan(800);
+    }
   });
 });
