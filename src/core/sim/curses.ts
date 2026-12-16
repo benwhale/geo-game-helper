@@ -459,7 +459,7 @@ export const EXPERT_CURSES_SEEN: {
   {
     name: "Curse of the Snack Zone",
     text:
-      "Before asking another question, the seekers must acquire a snack created in the country they're playing in, and, without colluding, use the same one-word adjective to describe it. They may make an attempt every 15 minutes, but may never re-use words.",
+      "Before asking another question, the seekers must acquire a snack created in the country they're playing in, and—without colluding—use the same one-word adjective to describe it. They may make an attempt every 15 minutes, but may never re-use words.",
     costText: "Eat a snack created in the country you're playing in.",
     source: "episode",
   },
