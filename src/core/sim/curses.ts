@@ -463,6 +463,13 @@ export const EXPERT_CURSES_SEEN: {
     costText: "Eat a snack created in the country you're playing in.",
     source: "episode",
   },
+  {
+    name: "Curse of Fortuna",
+    text:
+      "For the rest of the round, you may roll a die after answering a question, but before drawing cards. If you roll a four or above, your reward is doubled. If you roll a three or below, you get no reward. You do not need to roll the die.",
+    costText: "Discard a random card.",
+    source: "episode",
+  },
 ];
 
 /** Question categories Spotty Memory rolls over, in die order. */
