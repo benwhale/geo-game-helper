@@ -11,7 +11,7 @@ import { botActions, botCardPlays, stationStops, BOT_ANSWER_DELAY_S, computeAnsw
 import { CARD_BY_KEY, expertDeck, MOVE_MIN, POWERUPS, type Category } from "../core/sim/cards";
 import { costsCards, curseText, sized, spottyCategories } from "../core/sim/curses";
 import { DISCARD_ME, TIME_TRAP } from "../core/sim/expansion1";
-import { CONNOISSEUR, EXPERT_CURSES, EXPERT_CURSES_WITHOUT_TEXT, EXPERT_DRAFT, FORTUNA, RAIL_TYCOON } from "../core/sim/expert";
+import { BEHOLDER, CONNOISSEUR, EXPERT_CURSES, EXPERT_CURSES_WITHOUT_TEXT, EXPERT_DRAFT, FORTUNA, RAIL_TYCOON } from "../core/sim/expert";
 import {
   activeCurses,
   canAskAgain,
@@ -116,8 +116,8 @@ export function createSim(host: SimHost) {
   /** Deal the draft Expert deck in new Expert Mode games. */
   let newExpertDeck = loadJson<boolean>("expert-deck") !== false;
   let photoDraft: PhotoAnswer = {};
-  /** Fortuna: roll for the reward of the answer being sent. */
-  let gamble = false;
+  /** Fortuna: the question whose reward the hider will roll for. */
+  let gambleOn: string | null = null;
   let busy = false;
   let lastSig = "";
   let importText = "";
@@ -395,8 +395,8 @@ export function createSim(host: SimHost) {
 
   /** The Fortuna choice for an answer a person sends, used once. */
   function rollIt(): boolean | undefined {
-    const on = gamble && game?.config.hider === "human" && activeCurses(s!, now()).some((c) => c.key === FORTUNA);
-    gamble = false;
+    const on = gambleOn !== null && gambleOn === openQuestion(s!)?.id && game?.config.hider === "human" && activeCurses(s!, now()).some((c) => c.key === FORTUNA);
+    gambleOn = null;
     return on || undefined;
   }
 
@@ -1001,7 +1001,7 @@ export function createSim(host: SimHost) {
               ? el("button", { class: "link", onclick: () => dispatch({ type: "clearCurse", card: c.card }, "seeker") }, "Cleared")
               : null,
             // On a journey the app counts the stops itself.
-            c.key === RAIL_TYCOON && !s!.seeker.trip
+            c.key === RAIL_TYCOON && !(s!.seeker.trip && t < s!.seeker.trip.arrive)
               ? el("button", { class: "link", onclick: () => dispatch({ type: "railStop", card: c.card, manual: true }, forSeeker ? "seeker" : "hider") }, "The seekers stopped at a station: the hider draws one")
               : null,
             forSeeker && c.key === "curse-long-shot"
@@ -1155,12 +1155,14 @@ export function createSim(host: SimHost) {
       return el("div", { class: "card banner" }, ...parts.filter((x): x is HTMLElement => x !== null));
     }
     const canLie = s!.curses.some((c) => c.key === "curse-trickster" && !c.used && tricksterCovers(s!, c, q));
-    if (activeCurses(s!, t).some((c) => c.key === FORTUNA))
+    // Photos earn nothing under the Beholder, so there is nothing to roll for.
+    const free = q.category === "photo" && activeCurses(s!, t).some((c) => c.key === BEHOLDER);
+    if (!free && activeCurses(s!, t).some((c) => c.key === FORTUNA))
       parts.push(
         el(
           "label",
           { class: "check" },
-          el("input", { type: "checkbox", checked: gamble, onchange: (e: Event) => (gamble = (e.target as HTMLInputElement).checked) }),
+          el("input", { type: "checkbox", checked: gambleOn === q.id, onchange: (e: Event) => (gambleOn = (e.target as HTMLInputElement).checked ? q.id : null) }),
           el("span", {}, "Roll for the reward (Fortuna): 4 or more doubles it, 3 or less earns nothing"),
         ),
       );

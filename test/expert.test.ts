@@ -153,6 +153,18 @@ describe("Expert cards", () => {
     expect([end.hider.hand.length, activeCurses(end).length]).toEqual([3, 0]);
   });
 
+  it("Rail Tycoon: stops are counted by hand once an app journey is over", () => {
+    const rt = id("curse-rail-tycoon");
+    const path = [0, 1].map((k) => ({ lat: ORIGIN.lat + k * 0.01, lon: ORIGIN.lon, t: t1 + 100 + k * 100 }));
+    const trip = { depart: t1 + 100, arrive: t1 + 200, legs: [{ mode: "ride", label: "T", path }] } as unknown as Trip;
+    const manual: ActionBody = { type: "railStop", card: rt, manual: true };
+    const s = ok(seeking([rt, id("time-2")]), t1 + 50, { type: "travel", who: "seeker", trip }, "seeker");
+    expect(run(ok(s, t1 + 150, { type: "play", card: rt }), t1 + 160, manual, "seeker").error).toMatch(/counts the stops/);
+    const after = ok(s, t1 + 300, { type: "play", card: rt });
+    expect(after.seeker.trip).not.toBeNull();
+    expect(ok(after, t1 + 310, manual, "seeker").hider.hand).toHaveLength(1);
+  });
+
   it("needs another card for a random discard", () => {
     const f = id("curse-fortuna");
     expect(run(seeking([f]), t1 + 5, { type: "play", card: f }).error).toMatch(/another card/);

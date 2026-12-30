@@ -17,7 +17,9 @@ import type { CurseInfo, Sized } from "./curses";
  *     number: saved games refer to cards by it.
  *  3. For a card that isn't a curse, add its count to EXPERT_DRAFT and take
  *     the same number off the estimates there.
- * A game stores the deck it started with, so none of this changes saved games.
+ * A game stores the ids of the cards it was dealt, so adding cards or changing
+ * counts leaves saved games alone. Values and text are looked up by id: a
+ * corrected number of minutes also changes the totals of saved games.
  */
 
 const NONE = { questions: false, transit: false };

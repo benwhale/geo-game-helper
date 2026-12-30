@@ -1174,7 +1174,9 @@ function applyAction(s: SimState, a: Action): void {
       const c = activeCurses(s, t).find((x) => x.card === a.card && x.key === RAIL_TYCOON);
       must(c && ph !== "found", "No Rail Tycoon in force");
       if (a.manual) {
-        must(!s.seeker.trip, "The app counts the stops on this journey");
+        // A finished journey stays until the next move.
+        const onTrip = s.seeker.trip && t < s.seeker.trip.arrive;
+        must(!onTrip && !railDue(s, t).includes(c!), "The app counts the stops on this journey");
         drawRail(s, 1, log);
       } else {
         must(railDue(s, t).includes(c!), "No new stop yet");
