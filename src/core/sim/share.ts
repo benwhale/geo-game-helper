@@ -55,7 +55,8 @@ export function isSavedGame(g: unknown): g is SavedGame {
     ["computer", "human"].includes(c.hider) &&
     isNum(c.foundRadiusM) &&
     !!c.walk &&
-    typeof c.walk === "object";
+    typeof c.walk === "object" &&
+    (c.expansion1 === undefined || typeof c.expansion1 === "boolean");
   return (
     configOk &&
     x.actions.every(

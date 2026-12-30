@@ -1,4 +1,5 @@
 import type { GameSize, Ruleset } from "../game";
+import { DISCARD3, EXPAND2, EXPANSION1_CARDS } from "./expansion1";
 import { CURSES, curseText, curseTextAllSizes, sized, type CurseInfo, type Sized } from "./curses";
 
 /**
@@ -9,7 +10,8 @@ import { CURSES, curseText, curseTextAllSizes, sized, type CurseInfo, type Sized
  * minutes (small/medium/large). Power-up text is the printed wording;
  * curses are in curses.ts.
  */
-export type CardKind = "time" | "powerup" | "curse";
+/** "special" cards are in Expansion Pack Vol. 1: Time Trap, Discard Me and Nothing. */
+export type CardKind = "time" | "powerup" | "curse" | "special";
 
 export interface CardType {
   key: string;
@@ -20,6 +22,8 @@ export interface CardType {
   text: string;
   /** Time bonus minutes by game size. */
   minutes?: Record<GameSize, number>;
+  /** Percentage time bonuses: this share of the hiding time instead of minutes. */
+  percent?: number;
   /** Printed text with sized values, as [small, medium, large] for {i}. */
   values?: Sized[];
   /** Full curse data, for curses. */
@@ -28,6 +32,7 @@ export interface CardType {
 
 /** A card's text with the numbers for this game size. */
 export function cardText(c: CardType, size: GameSize): string {
+  if (c.percent) return `Adds ${c.percent}% of your hiding time, not counting other bonuses, if it is in your hand at the end of the round.`;
   if (c.kind === "time") return `Adds ${c.minutes![size]} minutes to your hiding time if it is in your hand at the end of the round.`;
   if (c.curse) {
     const t = curseText(c.curse, size);
@@ -56,6 +61,9 @@ export const POWERUPS = {
   expand: "draw1-expand1",
   duplicate: "duplicate",
   move: "move",
+  /** Expansion Pack Vol. 1. */
+  discard3: DISCARD3,
+  expand2: EXPAND2,
 } as const;
 
 export const CARD_TYPES: CardType[] = [
@@ -124,7 +132,7 @@ export const CARD_TYPES: CardType[] = [
   })),
 ];
 
-export const CARD_BY_KEY = new Map(CARD_TYPES.map((c) => [c.key, c]));
+export const CARD_BY_KEY = new Map([...CARD_TYPES, ...EXPANSION1_CARDS].map((c) => [c.key, c]));
 
 /** One physical card: its position in the full deck list and its type key. */
 export interface Card {
@@ -132,10 +140,13 @@ export interface Card {
   key: string;
 }
 
-/** Every card in the deck, unshuffled. */
-export function fullDeck(): Card[] {
+/**
+ * Every card in the deck, unshuffled. Expansion cards follow the home game's
+ * 100, so a card's id means the same thing with and without them.
+ */
+export function fullDeck(expansion1 = false): Card[] {
   const out: Card[] = [];
-  for (const t of CARD_TYPES) for (let i = 0; i < t.count; i++) out.push({ id: out.length, key: t.key });
+  for (const t of expansion1 ? [...CARD_TYPES, ...EXPANSION1_CARDS] : CARD_TYPES) for (let i = 0; i < t.count; i++) out.push({ id: out.length, key: t.key });
   return out;
 }
 

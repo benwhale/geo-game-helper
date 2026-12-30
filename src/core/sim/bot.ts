@@ -18,7 +18,8 @@ import {
   type SimZone,
 } from "./game";
 import { POWERUPS, rng, type Category } from "./cards";
-import type { CurseInfo } from "./curses";
+import { costsCards, sized, type CurseInfo } from "./curses";
+import { DISCARD_ME, NOTHING, TIME_TRAP } from "./expansion1";
 import { randomReplacement, type MenuItem } from "./menu";
 import { planTrip } from "./travel";
 
@@ -85,9 +86,17 @@ export function nearestZone(p: LatLon, zones: Zone[]): SimZone | null {
 /** How much the computer values a card in hand. */
 function cardValue(id: number, s: SimState): number {
   const c = cardType(id);
+  // A percentage card, for a round of about two hours.
+  if (c.percent) return c.percent * 1.2;
   if (c.kind === "time") return c.minutes![s.config.size];
   if (c.key === POWERUPS.duplicate) return 8;
   if (c.key === POWERUPS.veto || c.key === POWERUPS.randomize) return 3;
+  if (c.key === TIME_TRAP) return 6;
+  if (c.key === NOTHING) return -1;
+  // It would end all further draws: only taken when there is no choice.
+  if (c.key === "curse-empty-mind") return -5;
+  // Curses only a person can cast are dead cards here.
+  if (c.curse?.computer === false) return 0;
   // Curses are worth keeping over small time bonuses: the computer casts them.
   return c.kind === "curse" ? 5 : 1;
 }
@@ -103,6 +112,8 @@ export function bestCards(ids: number[], n: number, s: SimState): number[] {
 export function botCardActions(s: SimState): ActionBody[] {
   const d = s.hider.pendingDraws[0];
   if (d) return [{ type: "keep", cards: bestCards(d.cards, d.keep, s) }];
+  // It must be played before anything else, discards included (botCardPlays does).
+  if (s.hider.hand.some((c) => cardType(c).key === "curse-empty-mind")) return [];
   const over = s.hider.hand.length - s.hider.maxHand;
   if (over > 0) {
     const keep = new Set(bestCards(s.hider.hand, s.hider.maxHand, s));
@@ -192,6 +203,23 @@ export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: Menu
   const ofKey = (key: string) => hand.find((c) => cardType(c).key === key);
   const rand = rng(s.config.seed ^ Math.floor(t / 60));
 
+  // Empty Mind must be played at once: take the best three cards in the deck.
+  const empty = ofKey("curse-empty-mind");
+  if (empty !== undefined) {
+    const body: ActionBody = { type: "play", card: empty, pick: bestCards(s.deck, 3, s) };
+    return allowed(s, t, body) ? [body] : [];
+  }
+
+  // The Curse of the Chasm can force a swap, for free.
+  const forced = openQuestion(s);
+  if (forced?.mustRandomize) {
+    const m = randomReplacement(menu, s.asked, forced, rand);
+    if (m) {
+      const from = forced.askedFrom ?? positionOf(s, "seeker", forced.askedAt).pos;
+      return [{ type: "randomize", qid: forced.id, replacement: m.make(from, { id: `${forced.id}-c` }) }];
+    }
+  }
+
   // A question waiting for an answer: veto or randomize it if a "yes" would narrow things a lot.
   const q = openQuestion(s);
   if (q?.status === "pending" && q.question && q.question.type !== "weather") {
@@ -217,18 +245,31 @@ export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: Menu
   }
 
   // Draw 1, Expand 1 is always worth playing.
-  const expand = ofKey(POWERUPS.expand);
+  const expand = ofKey(POWERUPS.expand) ?? ofKey(POWERUPS.expand2);
   if (expand !== undefined) return [{ type: "play", card: expand }];
+
+  // A trap near where the seekers are now, whatever zone the hider is in, so it gives nothing away.
+  const trap = ofKey(TIME_TRAP);
+  if (trap !== undefined && ph === "seeking" && ctx.zones.length) {
+    const from = positionOf(s, "seeker", t).pos;
+    const near = ctx.zones
+      .filter((z) => haversine(z, from) > 500 && !s.traps.some((x) => x.zone.station === z.station))
+      .sort((a, b) => haversine(a, from) - haversine(b, from))
+      .slice(0, 8);
+    const z = near[Math.floor(rand() * near.length)];
+    if (z) return [{ type: "play", card: trap, zone: { station: z.station, name: z.name, lat: z.lat, lon: z.lon } }];
+  }
 
   // Discard / Draw when there are weak cards to swap.
   for (const [key, n] of [
+    [POWERUPS.discard3, 3],
     [POWERUPS.discard2, 2],
     [POWERUPS.discard1, 1],
   ] as const) {
     const card = ofKey(key);
     if (card === undefined) continue;
     const weak = cheapest(
-      hand.filter((c) => c !== card && cardValue(c, s) <= 2 && cardType(c).kind !== "curse"),
+      hand.filter((c) => c !== card && cardValue(c, s) <= 2 && (cardType(c).kind !== "curse" || cardType(c).curse!.computer === false)),
       s,
     );
     if (weak.length >= n) return [{ type: "play", card, discard: weak.slice(0, n) }];
@@ -240,7 +281,7 @@ export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: Menu
     if (t - last < BOT_CURSE_GAP_S) return [];
     for (const card of hand) {
       const info = cardType(card).curse;
-      if (!info) continue;
+      if (!info || info.computer === false) continue;
       const others = hand.filter((c) => c !== card);
       const body = curseCast(s, card, info, others, menu);
       if (body && allowed(s, t, body)) return [body];
@@ -252,9 +293,11 @@ export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: Menu
 /** The play action for casting a curse, paying its cost with the weakest cards, or null. */
 function curseCast(s: SimState, card: number, info: CurseInfo, others: number[], menu: MenuItem[]): ActionBody | null {
   const cost = info.cost;
-  const cheap = cheapest(others, s);
+  const discardMe = costsCards(cost) ? others.find((c) => cardType(c).key === DISCARD_ME) : undefined;
+  const cheap = cheapest(others, s).filter((c) => cardType(c).key !== NOTHING);
   let discard: number[] = [];
-  switch (cost.kind) {
+  if (discardMe !== undefined) discard = [discardMe];
+  else switch (cost.kind) {
     case "discard":
       if (cheap.length < cost.n) return null;
       discard = cheap.slice(0, cost.n);
@@ -262,15 +305,37 @@ function curseCast(s: SimState, card: number, info: CurseInfo, others: number[],
       if (discard.some((c) => cardValue(c, s) >= 5)) return null;
       break;
     case "discardPowerup": {
-      const p = cheap.find((c) => cardType(c).kind === "powerup" && cardType(c).key !== POWERUPS.duplicate);
+      const p = cheap.find((c) => cardType(c).kind === "powerup" && cardType(c).key !== POWERUPS.duplicate && !(cost.notMove && cardType(c).key === POWERUPS.move));
       if (p === undefined) return null;
       discard = [p];
       break;
     }
     case "discardTimeBonus": {
-      const p = cheap.find((c) => cardType(c).kind === "time");
-      if (p === undefined) return null;
-      discard = [p];
+      const n = cost.n ?? 1;
+      discard = cheap.filter((c) => cardType(c).kind === "time").slice(0, n);
+      if (discard.length < n) return null;
+      break;
+    }
+    case "discardCurse":
+      // Dead curses first; the live ones are worth more cast.
+      discard = cheap.filter((c) => cardType(c).curse?.computer === false).slice(0, cost.n);
+      if (discard.length < cost.n) return null;
+      break;
+    case "discardCard":
+      discard = cheap.filter((c) => cardType(c).key === cost.key).slice(0, cost.n);
+      if (discard.length < cost.n) return null;
+      break;
+    case "discardMinutes": {
+      const need = sized(cost.min, s.config.size);
+      let sum = 0;
+      for (const c of cheap) {
+        const m = cardType(c).minutes?.[s.config.size];
+        if (m === undefined || sum >= need) continue;
+        discard.push(c);
+        sum += m;
+      }
+      // Not worth much more than the card asks for.
+      if (sum < need || sum > need * 1.5) return null;
       break;
     }
     case "discardHand":
@@ -279,6 +344,11 @@ function curseCast(s: SimState, card: number, info: CurseInfo, others: number[],
       break;
     default:
       break;
+  }
+  if (info.key === "curse-gilded-inquiry") {
+    const left = menu.filter((m) => !s.asked.includes(m.template) && !s.banned.some((b) => b.template === m.template) && !s.gilded.length);
+    const m = left[Math.floor(rng(s.config.seed ^ card)() * left.length)];
+    return m ? { type: "play", card, ban: [{ template: m.template, category: m.category, label: m.label }] } : null;
   }
   if (info.key === "curse-drained-brain") {
     const open = openQuestion(s);

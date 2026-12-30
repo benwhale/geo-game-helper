@@ -1,6 +1,7 @@
 import type { GameSize } from "../core/game";
 import { cardText, POWERUPS, type CardType } from "../core/sim/cards";
 import { curseText, sized } from "../core/sim/curses";
+import { DISCARD_ME, NOTHING } from "../core/sim/expansion1";
 import { cardType } from "../core/sim/game";
 import { el } from "./dom";
 import { icon, ICONS } from "./theme";
@@ -10,8 +11,8 @@ import { icon, ICONS } from "./theme";
  * kind (time bonus, power-up, curse), the name or minutes in big type, and
  * the card text. Tapping a card is the main way to work with the hand.
  */
-export const KIND_LABEL = { time: "Time bonus", powerup: "Power-up", curse: "Curse" } as const;
-const KIND_ICON = { time: ICONS.hourglass, powerup: ICONS.bolt, curse: ICONS.curse } as const;
+export const KIND_LABEL = { time: "Time bonus", powerup: "Power-up", curse: "Curse", special: "Special" } as const;
+const KIND_ICON = { time: ICONS.hourglass, powerup: ICONS.bolt, curse: ICONS.curse, special: ICONS.cards } as const;
 
 export interface CardFaceOptions {
   size: GameSize;
@@ -29,6 +30,7 @@ export interface CardFaceOptions {
 
 /** Short title: minutes for a time bonus, the name otherwise. */
 export function cardTitle(c: CardType, size: GameSize): string {
+  if (c.percent) return `+${c.percent}%`;
   return c.kind === "time" ? `+${c.minutes![size]} min` : c.name.replace(/^Curse of (the )?/i, "");
 }
 
@@ -83,37 +85,69 @@ export function pile(label: string, count: number, top?: HTMLElement): HTMLEleme
  * What playing a card needs besides itself: how many other cards to tick
  * and what for. For a Duplicate, the first ticked card is the one it copies.
  */
-export function playNeeds(id: number, size: GameSize, others: number[]): { n: number; what: string; filter?: (c: number) => boolean } | null {
+export interface PlayNeeds {
+  n: number;
+  what: string;
+  /** Cards that can be ticked. */
+  filter?: (c: number) => boolean;
+  /** When a count isn't enough to tell (minutes): how far the ticked cards get. */
+  progress?: (others: number[]) => { done: boolean; text: string };
+}
+
+export function playNeeds(id: number, size: GameSize, others: number[]): PlayNeeds | null {
   const c = cardType(id);
   if (c.key === POWERUPS.discard1) return { n: 1, what: "the card to discard" };
   if (c.key === POWERUPS.discard2) return { n: 2, what: "the two cards to discard" };
+  if (c.key === POWERUPS.discard3) return { n: 3, what: "the three cards to discard" };
   if (c.key === POWERUPS.duplicate) {
     const copy = others[0] !== undefined ? cardType(others[0]) : null;
     const inner = copy?.curse ? curseNeeds(copy, size) : null;
     // Time bonuses, Veto and Randomize can't be copied mid-round.
     const copyable = (x: number) => {
       const t = cardType(x);
-      return t.kind !== "time" && t.key !== POWERUPS.veto && t.key !== POWERUPS.randomize && t.key !== POWERUPS.duplicate;
+      return t.kind !== "time" && t.key !== DISCARD_ME && t.key !== NOTHING && t.key !== POWERUPS.veto && t.key !== POWERUPS.randomize && t.key !== POWERUPS.duplicate;
     };
     return {
       n: 1 + (inner?.n ?? 0),
       what: copy ? `the card to copy${inner ? `, then ${inner.what}` : ""}` : "the card to copy",
       filter: copy ? inner?.filter : copyable,
+      progress: inner?.progress && ((o) => inner.progress!(o.slice(1))),
     };
   }
   if (c.curse) return curseNeeds(c, size);
   return null;
 }
 
-function curseNeeds(c: CardType, size: GameSize): { n: number; what: string; filter?: (c: number) => boolean } | null {
+const canPay = (x: number) => cardType(x).key !== NOTHING;
+const minutesOf = (x: number, size: GameSize) => cardType(x).minutes?.[size] ?? 0;
+
+function curseNeeds(c: CardType, size: GameSize): PlayNeeds | null {
   const cost = c.curse!.cost;
   switch (cost.kind) {
     case "discard":
-      return { n: cost.n, what: cost.n === 1 ? "one card to pay the cost" : `${cost.n} cards to pay the cost` };
+      return { n: cost.n, what: cost.n === 1 ? "one card to pay the cost" : `${cost.n} cards to pay the cost`, filter: canPay };
     case "discardPowerup":
-      return { n: 1, what: "a power-up to pay the cost", filter: (x) => cardType(x).kind === "powerup" };
+      return { n: 1, what: "a power-up to pay the cost", filter: (x) => cardType(x).kind === "powerup" && !(cost.notMove && cardType(x).key === POWERUPS.move) };
     case "discardTimeBonus":
-      return { n: 1, what: "a time bonus to pay the cost", filter: (x) => cardType(x).kind === "time" };
+      return { n: cost.n ?? 1, what: cost.n ? `${cost.n} time bonuses to pay the cost` : "a time bonus to pay the cost", filter: (x) => cardType(x).kind === "time" };
+    case "discardCurse":
+      return { n: cost.n, what: cost.n === 1 ? "another curse to pay the cost" : `${cost.n} other curses to pay the cost`, filter: (x) => cardType(x).kind === "curse" };
+    case "discardCard":
+      return { n: cost.n, what: cost.n === 1 ? "the card the cost names" : `the ${cost.n} cards the cost names`, filter: (x) => cardType(x).key === cost.key };
+    case "discardMinutes": {
+      const need = sized(cost.min, size);
+      return {
+        n: 1,
+        what: `time bonuses worth ${need} minutes or more`,
+        filter: (x) => minutesOf(x, size) > 0,
+        progress: (o) => {
+          const sum = o.reduce((a, x) => a + minutesOf(x, size), 0);
+          return { done: sum >= need, text: `${sum} of ${need} min` };
+        },
+      };
+    }
+    case "seekersWithin":
+      return { n: 0, what: `(the seekers must be within ${sized(cost.miles, size)} miles)` };
     case "seekersAway":
       return { n: 0, what: `(the seekers must be ${sized(cost.miles, size)}+ miles away)` };
     default:

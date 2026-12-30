@@ -364,6 +364,7 @@ button.gcard:hover:not(:disabled) { transform: translateY(-3px); background: var
 .gcard.time { --kind: #2b9348; }
 .gcard.powerup { --kind: #2f6fed; }
 .gcard.curse { --kind: #8e2ab5; }
+.gcard.special { --kind: #b45309; }
 .gcard .band {
   display: flex; align-items: center; gap: 6px; padding: 6px 9px; background: var(--kind); color: #fff;
   font-size: 10.5px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase;
@@ -416,3 +417,7 @@ button.gcard:hover:not(:disabled) { transform: translateY(-3px); background: var
 .result-hero { text-align: center; padding: 18px 14px; }
 .result-hero .big { font-size: 30px; font-weight: 800; color: var(--ink); line-height: 1.1; }
 .result-hero .muted { margin: 6px 0; }
+
+label.check { display: flex; align-items: center; gap: 8px; }
+label.check > input { flex: none; }
+label.check > span { margin: 0; font-size: 13px; color: inherit; }
