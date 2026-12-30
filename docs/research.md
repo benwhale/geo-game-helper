@@ -119,6 +119,24 @@ the structured data the simulator uses are in `src/core/sim/curses.ts` and
   riding), Overflowing Chalice extra draws, the free question, the endgame
   restriction, and curse bonuses (pressed by either side when earned).
   Photo, maze, rock and restaurant costs are left to the players.
+* **Expansion Pack Vol. 1** (checked 30 Dec 2026): 95 cards in the box, 80 of
+  them playable; the rest are a rules card and 14 curses printed again in
+  the other units. In `src/core/sim/expansion1.ts`, an optional deck.
+  * Contents: 50 curses; time bonus 20/36/60 min x4; +5% x4; +10% x4;
+    Discard 3 Draw 4 x4; Draw 2 Expand 2 x2; Discard Me x2; Nothing x5; Time
+    Trap x5 (+4/6/10 min every 15/30/60 min).
+  * Curse text and costs: two player transcriptions,
+    <https://austins.computer/low-effort/jetlag-expansion-curses.html> and
+    <https://github.com/lucacasonato/jetlagapp> (`rules/expansion_deck.md`),
+    agree on all 50 except the casting cost of the Seventh Seal ("Discard six
+    curses" in the first, none in the second). They may share an origin.
+  * The other cards and all counts come from the second one only, and match
+    the inventory in <https://github.com/leoherzog/jltg-hide-and-seek>.
+  * Rulings: the official <https://rules.jetlagthegame.com/expansion/>.
+  * To check against real cards: the Seventh Seal's cost; the 20 / 36 / 60
+    time bonus (24 would fit the other bonuses' pattern better than 20); what
+    the Untethered Spirit's cost "The tracker is reversed" means (the app
+    shows the hider to the seekers and hides the seekers from the hider).
 * **Expert Mode deck:** the Expert Mode Expansion Pack (50 cards, an Expert
   investigation book and rulebook) went on sale on the Nebula store on
   25 Nov 2026. No card list is public yet. Two cards are legible in the

@@ -150,6 +150,16 @@ game clock you can pause, speed up (up to 60x) or skip forward.
   play, cast or discard it; when it needs other cards (a Discard, a
   Duplicate, a curse's casting cost) tap those too. Seekers see how many
   cards the hider holds, and the whole hand is revealed at the end.
+* **Expansion Pack Vol. 1 (optional):** tick "Add Expansion Pack Vol. 1 to
+  the deck" before starting a game to shuffle in its 80 cards: 50 more
+  curses, bigger and percentage time bonuses, Discard 3 Draw 4, Draw 2
+  Expand 2, Time Traps, Discard Me and Nothing. Time Traps go on a station
+  you click on the map and spring by themselves when the seekers' journey
+  passes through. The simulator works out what it can (costs, dice, vetoes
+  and swaps, zone size, frozen seekers, predictions, the one lie) and leaves
+  the rest (a photo, push-ups, a queue) to the players. The computer hider
+  only casts the curses that make sense without a person. Card text comes
+  from players' transcriptions; see `docs/research.md`.
 * **Ending:** the round ends when you find the hider, or when the seekers
   press **Give up and reveal the hider** (twice). The result shows the
   hider's total time with bonuses and their final hand, and **Play again**

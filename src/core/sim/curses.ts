@@ -1,4 +1,5 @@
 import type { GameSize } from "../game";
+import { EXPANSION1_CURSES } from "./expansion1";
 
 /**
  * The 24 curses of the Hide and Seek home game deck, transcribed from the
@@ -21,10 +22,24 @@ export type CurseCost =
   /** Discard this many other cards. */
   | { kind: "discard"; n: number }
   | { kind: "discardHand" }
-  | { kind: "discardPowerup" }
-  | { kind: "discardTimeBonus" }
+  /** A power-up (some cards' official list leaves out Move). */
+  | { kind: "discardPowerup"; notMove?: boolean }
+  /** This many time bonuses (one unless given). */
+  | { kind: "discardTimeBonus"; n?: number }
+  /** This many other curses. */
+  | { kind: "discardCurse"; n: number }
+  /** This many of one particular card. */
+  | { kind: "discardCard"; key: string; n: number }
+  /** Time bonuses worth at least this many minutes in total. */
+  | { kind: "discardMinutes"; min: Sized }
   /** Seekers must be at least this many miles from the hider. */
   | { kind: "seekersAway"; miles: Sized }
+  /** Seekers must be at most this many miles from the hider. */
+  | { kind: "seekersWithin"; miles: Sized }
+  /** The hider's zone shrinks to half its radius, and they must be inside it. */
+  | { kind: "halfZone" }
+  /** The last question was asked in the endgame. */
+  | { kind: "lastQuestionInEndgame" }
   /** Roll a d6; on these faces the curse has no effect. */
   | { kind: "roll"; failOn: number[] }
   /** The seekers' next question earns the hider nothing. */
@@ -34,13 +49,17 @@ export type CurseCost =
 
 export type CurseDuration =
   /** Until the seekers do the task and press Cleared. */
-  | { kind: "untilCleared" }
+  | { kind: "untilCleared"; /** Clears by itself after this long. */ autoMin?: Sized }
   /** A fixed time, by game size. */
   | { kind: "minutes"; min: Sized }
   /** For the rest of the hider's run. */
   | { kind: "restOfRun" }
   /** The next n question answers. */
-  | { kind: "answers"; n: number };
+  | { kind: "answers"; n: number }
+  /** The next n questions asked. */
+  | { kind: "questions"; n: number }
+  /** Takes effect at once and is over. */
+  | { kind: "instant" };
 
 export interface CurseInfo {
   key: string;
@@ -59,7 +78,9 @@ export interface CurseInfo {
   bonus?: { min: Sized; when: string };
   /** Can't be cast in the endgame. */
   notInEndgame?: boolean;
-  /** Extra ruling from the rulebook's curse notes, shortened. */
+  /** False when only a person can cast it (a photo, push-ups, a queue): the computer hider doesn't. */
+  computer?: boolean;
+  /** Extra ruling from the rulebook's curse notes, shortened. Empty when there is none. */
   ruling: string;
 }
 
@@ -365,7 +386,10 @@ export const CURSES: CurseInfo[] = [
   },
 ];
 
-export const CURSE_BY_KEY = new Map(CURSES.map((c) => [c.key, c]));
+export const CURSE_BY_KEY = new Map([...CURSES, ...EXPANSION1_CURSES].map((c) => [c.key, c]));
+
+/** Costs paid with cards, which a Discard Me can cover whole. */
+export const costsCards = (c: CurseCost) => c.kind.startsWith("discard");
 
 const SIZE_INDEX: Record<GameSize, number> = { small: 0, medium: 1, large: 2 };
 
