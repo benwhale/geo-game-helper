@@ -162,7 +162,7 @@ game clock you can pause, speed up (up to 60x) or skip forward.
   from players' transcriptions; see `docs/research.md`.
 * **Draft Expert deck:** Expert Mode games deal a draft of the Expert deck
   unless you untick it before starting. It has 100 cards in the home game's
-  proportions: the ten Expert curses whose text is known, Random Time
+  proportions: the twelve Expert curses whose text is known, Random Time
   Bonuses, 45-minute bonuses, no 5-minute ones, and home game cards for the
   rest. Most counts are estimates; "What's in the draft deck" on the start
   screen says which. To add a card as it turns up, see the top of

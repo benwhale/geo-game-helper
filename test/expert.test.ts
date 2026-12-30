@@ -196,6 +196,17 @@ describe("Expert cards", () => {
     expect(run(asked, t1 + 11, { type: "answer", qid: "p", answer: null, gamble: true }).error).toMatch(/Fortuna/);
   });
 
+  it("Viral Moment stops questions until cleared, and not in the endgame", () => {
+    const v = id("curse-viral-moment");
+    const radar: ActionBody = { type: "ask", q: of("radar").make(ORIGIN, { id: "r" }) };
+    let s = ok(seeking([v]), t1 + 5, { type: "play", card: v });
+    expect(run(s, t1 + 6, radar, "seeker").error).toMatch(/Viral Moment/);
+    s = ok(s, t1 + 7, { type: "clearCurse", card: v }, "seeker");
+    ok(s, t1 + 8, radar, "seeker");
+    const end = ok(seeking([v]), t1 + 5, { type: "endgame" }, "system");
+    expect(run(end, t1 + 6, { type: "play", card: v }).error).toMatch(/endgame/);
+  });
+
   it("the computer can cast the curses that don't need a person", () => {
     const ctx = { tt, sets, zones: [], difficulty: null };
     const at = t1 + 11 * 60;
@@ -204,7 +215,7 @@ describe("Expert cards", () => {
       const [body] = botCardPlays(seeking([card, ...extra]), ctx, at, menu);
       expect(body).toMatchObject({ type: "play", card });
     }
-    for (const key of ["rochambeau", "snack-zone", "fortuna"])
+    for (const key of ["rochambeau", "snack-zone", "fortuna", "hoarfrost", "viral-moment"])
       expect(botCardPlays(seeking([id(`curse-${key}`), id("time-5"), id("time-2")]), ctx, at, menu)).toEqual([]);
   });
 });

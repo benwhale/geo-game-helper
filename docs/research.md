@@ -148,17 +148,17 @@ the structured data the simulator uses are in `src/core/sim/curses.ts` and
     time bonuses. Remove everything other than time bonuses from the deck for
     the rest of the round.
   The photos also show an Expert time bonus of 4 / 6 / 10 min and the Random
-  Time Bonus. Season 20 has since shown eight more curses with their full text
+  Time Bonus. Season 20 has since shown ten more curses with their full text
   and the Random Time Bonus's values (10 to 60 min, one die).
 * **Draft Expert deck** (30 Dec 2026, `src/core/sim/expert.ts`): what Expert
   Mode games deal until the real list is known.
-  * Seen on screen or in photos: the text of ten curses; the Random Time
+  * Seen on screen or in photos: the text of twelve curses; the Random Time
     Bonus's large-game values.
   * Reported by viewers: 4 Vetoes and 2 Duplicates; no 5-minute bonuses;
     10-minute ones unchanged; 45-minute ones (three held at once); a base
     game Luxury Car.
   * Estimated: that the deck is 100 cards split 55 / 21 / 24 like the home
-    game's; every other count; which 14 home game curses stay; small and
+    game's; every other count; which 12 home game curses stay; small and
     medium values of the Random Time Bonus, the 45-minute bonus and
     Rochambeau's cost (40% and 60% of large, the home game's usual ratio).
   * Left out, text unknown: William Tell, Cha Cha Slide, Hitchhiker, Doorman

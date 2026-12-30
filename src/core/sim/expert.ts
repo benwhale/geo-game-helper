@@ -148,7 +148,38 @@ export const EXPERT_CURSES: CurseInfo[] = [
     computer: false,
     ruling: "",
   },
+  {
+    key: "curse-hoarfrost",
+    name: "Curse of the Hoarfrost",
+    text: "For the rest of the round, at least one seeker must be holding a piece of ice when they ask a question.",
+    costText: "You must be holding a piece of ice.",
+    cost: { kind: "manual" },
+    duration: { kind: "restOfRun" },
+    blocks: NONE,
+    computer: false,
+    ruling: "",
+  },
+  {
+    key: "curse-viral-moment",
+    name: "Curse of the Viral Moment",
+    text:
+      "The seekers must successfully flip a bottle, landing it upright, before asking another question. They may only attempt a flip once every 30 minutes. This curse cannot be played during the endgame.",
+    costText: "You have one attempt to flip a bottle. If it does not land upright, this curse has no effect.",
+    cost: { kind: "manual" },
+    duration: { kind: "untilCleared" },
+    blocks: { questions: true, transit: false },
+    notInEndgame: true,
+    computer: false,
+    ruling: "",
+  },
 ];
+
+/** What is still unsure on an Expert curse whose text is known. */
+const CURSE_DRAFT_NOTES: Record<string, string> = {
+  "curse-rochambeau": "The 30-minute cost is from season 20 (a large game). The small and medium costs are estimates.",
+  "curse-viral-moment":
+    "The 30-minute wait is from season 20 (a large game); smaller games may have a shorter one. Flip your bottle before casting: if it doesn't land upright, discard this card instead.",
+};
 
 /**
  * Expert curses known only from rulings in the rulebook. Their card text and
@@ -225,9 +256,7 @@ export const EXPERT_NEW_CARDS: CardType[] = [
     count: 1,
     text: "",
     curse: c,
-    ...(c.key === "curse-rochambeau"
-      ? { draft: "The 30-minute cost is from season 20 (a large game). The small and medium costs are estimates." }
-      : {}),
+    draft: CURSE_DRAFT_NOTES[c.key],
   })),
 ];
 
@@ -248,6 +277,8 @@ export const EXPERT_BLOCKS: Record<string, number> = {
   [BEHOLDER]: 11,
   "curse-snack-zone": 12,
   [FORTUNA]: 13,
+  "curse-hoarfrost": 14,
+  "curse-viral-moment": 15,
 };
 
 /**
