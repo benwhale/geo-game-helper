@@ -7,14 +7,16 @@ import {
   CARD_BY_KEY,
   drawRule,
   fullDeck,
+  KEY_BY_ID,
   MOVE_MIN,
   POWERUPS,
   rng,
   shuffle,
   type Category,
 } from "./cards";
-import { costsCards, CURSE_BY_KEY, curseText, sized, spottyCategories, type CurseInfo } from "./curses";
+import { costsCards, CURSE_BY_KEY, curseText, sized, spottyCategories, type CurseInfo, type Sized } from "./curses";
 import { DISCARD_ME, NOTHING, TIME_TRAP, TRAP_EVERY, TRAP_STEP } from "./expansion1";
+import { BEHOLDER, BERMUDA, CONNOISSEUR, FORTUNA, POCKETWATCH, RAIL_TYCOON, SANDMAN } from "./expert";
 import { tripPosition, type Trip } from "./travel";
 
 /**
@@ -43,6 +45,8 @@ export interface SimConfig {
   walk: WalkOptions;
   /** Expansion Pack Vol. 1 is shuffled into the deck. */
   expansion1?: boolean;
+  /** Card ids dealt instead of the home game's 100 (the draft Expert deck). Expansion cards are added to these. */
+  deck?: number[];
 }
 
 export type Role = "hider" | "seeker";
@@ -107,7 +111,7 @@ export type ActionBody =
   | { type: "lockZone"; zone: SimZone }
   | { type: "ask"; q: AskedQuestion }
   | { type: "thermometerEnd"; qid: string; to: LatLon }
-  | { type: "answer"; qid: string; answer: string | null; hiderValue?: number; photo?: PhotoAnswer; lie?: boolean }
+  | { type: "answer"; qid: string; answer: string | null; hiderValue?: number; photo?: PhotoAnswer; lie?: boolean; /** Roll for the reward (Fortuna). */ gamble?: boolean }
   | { type: "veto"; qid: string; card: number }
   /** No card when the Curse of the Chasm forces it. */
   | { type: "randomize"; qid: string; card?: number; replacement: AskedQuestion }
@@ -122,6 +126,8 @@ export type ActionBody =
       ban?: { template: string; category: Category; label: string }[];
       /** Cards chosen from the deck (Empty Mind). */
       pick?: number[];
+      /** Question category chosen (Connoisseur). */
+      category?: Category;
       /** Station for a Time Trap, and where its stops and platforms are. */
       zone?: SimZone;
       stops?: LatLon[];
@@ -135,6 +141,8 @@ export type ActionBody =
   /** The seekers visited or passed through a trapped station. */
   | { type: "springTrap"; card: number }
   | { type: "clearCurse"; card: number }
+  /** The seekers stopped at a station under the Rail Tycoon. By hand when the app isn't running their journey. */
+  | { type: "railStop"; card: number; manual?: boolean }
   /** The hider claims a curse's bonus (egg cracked, lemon dropped...). */
   | { type: "curseBonus"; card: number }
   | { type: "moveDone"; zone: SimZone }
@@ -247,6 +255,10 @@ export interface CastCurse {
   disabled?: string;
   /** How many times Spotty Memory has rolled. */
   rolls?: number;
+  /** Category chosen for the Connoisseur. */
+  category?: string;
+  /** Rail Tycoon: when the last stop paid for was reached. */
+  railAt?: number;
   /** Bonus minutes already awarded to the hider. */
   bonusMin?: number;
 }
@@ -281,13 +293,16 @@ export function sanitizePhoto(p: PhotoAnswer | undefined): PhotoAnswer | undefin
 
 export const hideEnd = (c: SimConfig) => c.startTime + c.hidingMin * 60;
 
-const DECK = fullDeck(true);
-
 export function cardName(id: number): string {
-  const key = DECK[id]?.key;
-  return CARD_BY_KEY.get(key ?? "")?.name ?? `Card ${id}`;
+  return CARD_BY_KEY.get(KEY_BY_ID.get(id) ?? "")?.name ?? `Card ${id}`;
 }
-export const cardType = (id: number) => CARD_BY_KEY.get(DECK[id]?.key ?? "")!;
+export const cardType = (id: number) => CARD_BY_KEY.get(KEY_BY_ID.get(id) ?? "")!;
+
+/** Every card in this game, unshuffled. */
+function gameDeck(c: SimConfig): number[] {
+  const all = fullDeck(c.expansion1).map((x) => x.id);
+  return c.deck ? [...c.deck, ...all.slice(fullDeck().length)] : all;
+}
 
 export function initialState(config: SimConfig, realNow = 0): SimState {
   return {
@@ -310,7 +325,7 @@ export function initialState(config: SimConfig, realNow = 0): SimState {
     },
     seeker: { pos: config.origin, trip: null },
     deck: shuffle(
-      fullDeck(config.expansion1).map((c) => c.id),
+      gameDeck(config),
       rng(config.seed),
     ),
     discardPile: [],
@@ -395,6 +410,8 @@ export function curseBlocksQuestion(s: SimState, t: number, q: { template: strin
   for (const c of activeCurses(s, t)) {
     if (c.disabled && curseCategory(q.category) === c.disabled)
       return `Curse of Spotty Memory: ${c.disabled} questions are disabled until the next question.`;
+    if (c.key === BERMUDA && q.category !== "radar" && q.category !== "photo")
+      return "Curse of the Bermuda Triangle: only photo and radar questions until a radar hits.";
     if (c.key === "curse-urban-explorer" && positionOf(s, "seeker", t).riding)
       return "Curse of the Urban Explorer: no questions on transit or in a station (platforms and station buildings too).";
     if (c.key === FREEWHEELER && !positionOf(s, "seeker", t).riding)
@@ -407,6 +424,27 @@ export function curseBlocksQuestion(s: SimState, t: number, q: { template: strin
     }
   }
   return null;
+}
+
+/** The Bermuda Triangle lets the seekers ask any radar again. */
+export const canAskAgain = (s: SimState, t: number, q: { category: Category }): boolean =>
+  q.category === "radar" && activeCurses(s, t).some((c) => c.key === BERMUDA);
+
+/** The Pocketwatch lets the hider keep any number of time bonuses as one card kept. */
+export const hasPocketwatch = (s: SimState): boolean => s.curses.some((c) => c.key === POCKETWATCH);
+
+/** How many of the cards allowed to be kept these use up. */
+export function keepSlots(s: SimState, cards: number[]): number {
+  const time = cards.filter((c) => cardType(c).kind === "time").length;
+  return hasPocketwatch(s) ? cards.length - time + Math.min(1, time) : cards.length;
+}
+
+/** Why these can't be the cards kept from the oldest draw, or null. */
+export function keepError(s: SimState, cards: number[]): string | null {
+  const d = s.hider.pendingDraws[0];
+  if (!d) return "Nothing to keep";
+  const valid = new Set(cards).size === cards.length && cards.every((c) => d.cards.includes(c));
+  return valid && cards.length >= d.keep && keepSlots(s, cards) <= d.keep ? null : `Keep exactly ${d.keep}`;
 }
 
 /** Extra minutes from curse bonuses (egg cracked, lemon dropped...). */
@@ -465,21 +503,52 @@ export function trapReachedAt(s: SimState, tr: TimeTrap, t: number): number | nu
 export const trapsReached = (s: SimState, t: number): TimeTrap[] =>
   s.traps.filter((tr) => tr.sprungAt === undefined && trapReachedAt(s, tr, t) !== null);
 
+/** Stops the seekers have reached that the Rail Tycoon hasn't paid for yet, and whether their ride is over. */
+export function railProgress(s: SimState, c: CastCurse, t: number): { stops: number; last?: number; done: boolean } {
+  // The ride they were on when it was cast, or else their next one.
+  const ride = s.seeker.trip?.legs.find((l) => l.mode === "ride" && l.path[l.path.length - 1].t > c.castAt);
+  if (!ride) return { stops: 0, done: false };
+  // The first point is where they got on.
+  const reached = ride.path.slice(1).filter((p) => p.t > (c.railAt ?? c.castAt) && p.t <= t);
+  return { stops: reached.length, last: reached[reached.length - 1]?.t, done: t >= ride.path[ride.path.length - 1].t };
+}
+
+/** Rail Tycoons with cards to draw, or whose ride has ended. */
+export const railDue = (s: SimState, t: number): CastCurse[] =>
+  activeCurses(s, t).filter((c) => {
+    if (c.key !== RAIL_TYCOON) return false;
+    const p = railProgress(s, c, t);
+    return p.stops > 0 || p.done;
+  });
+
+/** Minutes a Random Time Bonus rolled, once the round is over. */
+export function rolledMin(s: SimState, id: number): number | undefined {
+  const dice = cardType(id).dice;
+  return dice && s.foundAt !== undefined ? sized(dice[curseRoll(s, id, 0) - 1], s.config.size) : undefined;
+}
+
+/** Average minutes of a Random Time Bonus. */
+export const averageMin = (dice: Sized[], size: GameSize): number => dice.reduce((a, d) => a + sized(d, size), 0) / dice.length;
+
 /** All the hider's bonus minutes if the round ended at t: hand, curses and traps. */
 export const totalBonusMin = (s: SimState, t: number) => timeBonusMin(s, t) + curseBonusMin(s) + trapBonusMin(s);
 
 /**
  * Time bonus in minutes from the hider's hand at time t (a Duplicate doubles
  * the biggest). Percentage cards count hiding time only, so they don't
- * build on other bonuses; the Seventh Seal's doubling is hiding time.
+ * build on other bonuses. A Random Time Bonus counts as its average until
+ * the round ends and it is rolled. The Seventh Seal's doubling is hiding time.
  */
 export function timeBonusMin(s: SimState, t = 0): number {
   const seal = s.curses.reduce((a, c) => a + (c.key === "curse-seventh-seal" ? (c.bonusMin ?? 0) : 0), 0);
   const hidden = hiddenSeconds(s, t) / 60 + seal;
   const mins = s.hider.hand
-    .map((id) => cardType(id))
-    .filter((c) => c.kind === "time")
-    .map((c) => (c.percent ? (hidden * c.percent) / 100 : c.minutes![s.config.size]))
+    .filter((id) => cardType(id).kind === "time")
+    .map((id) => {
+      const c = cardType(id);
+      if (c.dice) return rolledMin(s, id) ?? averageMin(c.dice, s.config.size);
+      return c.percent ? (hidden * c.percent) / 100 : c.minutes![s.config.size];
+    })
     .sort((a, b) => b - a);
   const dups = s.hider.hand.filter((id) => cardType(id).key === POWERUPS.duplicate).length;
   let total = mins.reduce((a, b) => a + b, 0);
@@ -508,14 +577,18 @@ function draw(s: SimState, n: number): number[] {
   for (let i = 0; i < n; i++) {
     if (s.deck.length === 0) {
       if (s.discardPile.length === 0) break;
+      const back = s.curses.some((c) => c.key === SANDMAN) ? s.discardPile.filter(isTime) : s.discardPile;
+      if (back.length === 0) break;
       s.reshuffles++;
-      s.deck = shuffle(s.discardPile, rng(s.config.seed + s.reshuffles * 7919));
+      s.deck = shuffle(back, rng(s.config.seed + s.reshuffles * 7919));
       s.discardPile = [];
     }
     out.push(s.deck.shift()!);
   }
   return out;
 }
+
+const isTime = (id: number) => cardType(id).kind === "time";
 
 function removeFromHand(s: SimState, ids: number[]) {
   for (const id of ids) {
@@ -529,6 +602,38 @@ function settle(tr: Traveller, t: number) {
   if (tr.trip) {
     tr.pos = tripPosition(tr.trip, t).pos;
     if (t >= tr.trip.arrive) tr.trip = null;
+  }
+}
+
+/** Draw the Rail Tycoon's cards for stops reached by now, and end it once the seekers get off. */
+function payRail(s: SimState, t: number, log: (text: string, visible?: LogEntry["visible"]) => void, gettingOff = false) {
+  if (s.foundAt !== undefined) return;
+  for (const c of activeCurses(s, t)) {
+    if (c.key !== RAIL_TYCOON) continue;
+    const p = railProgress(s, c, t);
+    if (p.stops) {
+      c.railAt = p.last;
+      drawRail(s, p.stops, log);
+    }
+    if (p.done || (gettingOff && positionOf(s, "seeker", t).riding)) {
+      c.clearedAt = t;
+      if (!s.discardPile.includes(c.card)) s.discardPile.push(c.card);
+      log("Curse of the Rail Tycoon is over: the seekers got off.");
+    }
+  }
+}
+
+function drawRail(s: SimState, n: number, log: (text: string, visible?: LogEntry["visible"]) => void) {
+  const cards = draw(s, n);
+  s.hider.hand.push(...cards);
+  if (cards.length) log(`Rail Tycoon: hider drew ${cards.map(cardName).join(", ")}`, "hider");
+}
+
+/** The round is over: say what each Random Time Bonus in hand rolled. */
+function logRolls(s: SimState, log: (text: string) => void) {
+  for (const id of s.hider.hand) {
+    const min = rolledMin(s, id);
+    if (min !== undefined) log(`Random Time Bonus: rolled a ${curseRoll(s, id, 0)}, worth ${min} minutes.`);
   }
 }
 
@@ -590,7 +695,7 @@ function castCurse(
     case "discardMinutes": {
       const need = sized(cost.min, s.config.size);
       const d = a.discard ?? [];
-      pick(d.length, (c) => !!cardType(c).minutes, "time bonuses (not percentages)");
+      pick(d.length, (c) => !!cardType(c).minutes, "time bonuses (not percentages or random ones)");
       must(d.reduce((x, c) => x + cardType(c).minutes![s.config.size], 0) >= need, `Casting cost: tick time bonuses worth at least ${need} minutes`);
       break;
     }
@@ -614,6 +719,15 @@ function castCurse(
     case "discardHand":
       paid = others;
       break;
+    case "discardNonTime":
+      paid = others.filter((c) => !isTime(c));
+      break;
+    case "discardRandom": {
+      const from = others.filter((c) => cardType(c).key !== NOTHING);
+      must(from.length, "Casting cost: you need another card to discard");
+      paid = [from[Math.floor(rng(s.config.seed ^ (a.card * 2654435761) ^ Math.floor(t))() * from.length)]];
+      break;
+    }
     case "seekersAway": {
       const miles = sized(cost.miles, s.config.size);
       const d = haversine(positionOf(s, "seeker", t).pos, positionOf(s, "hider", t).pos);
@@ -630,6 +744,8 @@ function castCurse(
     const open = openQuestion(s);
     must(!ban.some((q) => q.template === open?.template), "You can't ban the question just asked");
   }
+  if (info.key === CONNOISSEUR)
+    must(a.category && spottyCategories(s.config.ruleset, s.config.size).includes(a.category), "Choose a question category");
   const clash = info.key === FREEWHEELER ? "curse-urban-explorer" : info.key === "curse-urban-explorer" ? FREEWHEELER : null;
   must(!clash || !activeCurses(s, t).some((c) => c.key === clash), "The Freewheeler and the Urban Explorer can't both be active: no question could be asked");
   if (info.key === "curse-gilded-inquiry") {
@@ -667,6 +783,8 @@ function castCurse(
   s.curses.push(c);
   const txt = curseText(info, s.config.size);
   log(`Hider cast ${info.name}: ${txt.text}`);
+  // A hand with no limit has nothing to reduce.
+  if (cost.kind === "handSize" && s.hider.maxHand < NO_HAND_LIMIT) s.hider.maxHand = Math.max(1, s.hider.maxHand - cost.n);
   if (cost.kind === "freeQuestion") s.freeQuestions.push({ from: t, curse: info.name });
   if (info.key === "curse-drained-brain") {
     s.banned.push(...a.ban!.map((q) => ({ template: q.template, label: q.label })));
@@ -683,6 +801,14 @@ function castCurse(
       s.discardPile = s.discardPile.filter(keep);
       break;
     }
+    case SANDMAN:
+      s.deck = s.deck.filter(isTime);
+      s.discardPile = s.discardPile.filter(isTime);
+      break;
+    case CONNOISSEUR:
+      c.category = a.category;
+      log(`Curse of the Connoisseur: the hider chose ${a.category} questions.`);
+      break;
     case "curse-tiny-home":
       s.hider.zoneScale *= 0.5;
       s.hider.bonusScale *= 1.5;
@@ -795,6 +921,7 @@ function applyAction(s: SimState, a: Action): void {
           must(a.type === "place" && haversine(a.pos, z) <= zoneRadiusM(s), "After hiding, stay inside your zone");
         }
       }
+      if (a.who === "seeker") payRail(s, t, log, true);
       settle(tr, t);
       if (a.type === "travel") {
         tr.trip = a.trip;
@@ -819,7 +946,7 @@ function applyAction(s: SimState, a: Action): void {
     case "ask": {
       must(ph === "seeking" || ph === "endgame", "Questions can be asked once the hiding period is over");
       must(!openQuestion(s), "Wait for the answer to the last question first");
-      must(!s.asked.includes(a.q.template), "That question has already been asked");
+      must(!s.asked.includes(a.q.template) || canAskAgain(s, t, a.q), "That question has already been asked");
       const cursed = curseBlocksQuestion(s, t, a.q);
       must(!cursed, cursed);
       s.asked.push(a.q.template);
@@ -864,7 +991,20 @@ function applyAction(s: SimState, a: Action): void {
         log("Hider told their Trickster lie", "hider");
       }
       log(`Hider answered ${q!.label}${q!.category === "photo" ? " with a photo" : `: ${a.answer ?? "not in reach"}`}`);
-      const rule = drawRule(s.config.ruleset, q!.category, isPositive(a.answer));
+      const bermuda = q!.category === "radar" ? activeCurses(s, t).filter((c) => c.key === BERMUDA) : [];
+      if (isPositive(a.answer))
+        for (const c of bermuda) {
+          c.clearedAt = t;
+          s.discardPile.push(c.card);
+          log("A hit: Curse of the Bermuda Triangle is over.");
+        }
+      const rule = bermuda.length ? { draw: 2, keep: 1 } : drawRule(s.config.ruleset, q!.category, isPositive(a.answer));
+      const beholders = activeCurses(s, t).filter((c) => c.key === BEHOLDER).length;
+      if (beholders && q!.category === "photo") {
+        log("Photo questions are free (Curse of the Beholder): the hider draws nothing.", "hider");
+        return;
+      }
+      rule.keep += beholders;
       const free = s.freeQuestions.findIndex((x) => q!.askedAt >= x.from);
       if (free >= 0) {
         const [{ curse }] = s.freeQuestions.splice(free, 1);
@@ -872,13 +1012,23 @@ function applyAction(s: SimState, a: Action): void {
         return;
       }
       if (q!.rewards === 0) return;
+      rule.draw += activeCurses(s, t).filter((c) => c.category !== undefined && c.category === curseCategory(q!.category)).length;
+      let times = q!.rewards ?? 1;
+      if (a.gamble) {
+        const f = activeCurses(s, t).find((c) => c.key === FORTUNA);
+        must(f, "Rolling for the reward needs the Curse of Fortuna");
+        f!.rolls = (f!.rolls ?? 0) + 1;
+        const r = curseRoll(s, f!.card, f!.rolls);
+        times *= r >= 4 ? 2 : 0;
+        log(`Curse of Fortuna: the hider rolled a ${r}. ${r >= 4 ? "Double reward." : "No reward."}`);
+      }
       const chalice = activeCurses(s, t).find((c) => c.answersLeft !== undefined);
       if (chalice) {
         chalice.answersLeft!--;
         rule.draw++;
       }
       const keepAll = activeCurses(s, t).some((c) => c.key === "curse-divine-blessing");
-      for (let i = 0; i < (q!.rewards ?? 1); i++) {
+      for (let i = 0; i < times; i++) {
         const cards = draw(s, rule.draw);
         if (cards.length) s.hider.pendingDraws.push({ cards, keep: keepAll ? cards.length : Math.min(rule.keep, cards.length) });
       }
@@ -901,7 +1051,7 @@ function applyAction(s: SimState, a: Action): void {
         log(`Hider vetoed ${q!.label}`);
       } else {
         // A randomized question does not count as asked.
-        s.asked = s.asked.filter((x) => x !== q!.template);
+        s.asked.splice(s.asked.lastIndexOf(q!.template), 1);
         must(!s.asked.includes(a.replacement.template), "Replacement already asked");
         s.asked.push(a.replacement.template);
         addQuestion(s, a.replacement, t);
@@ -915,8 +1065,8 @@ function applyAction(s: SimState, a: Action): void {
     }
     case "keep": {
       const d = s.hider.pendingDraws[0];
-      must(d, "Nothing to keep");
-      must(a.cards.length === d.keep && a.cards.every((c) => d.cards.includes(c)), `Keep exactly ${d.keep}`);
+      const wrong = keepError(s, a.cards);
+      must(!wrong, wrong);
       s.hider.pendingDraws.shift();
       s.hider.hand.push(...a.cards);
       s.discardPile.push(...d.cards.filter((c) => !a.cards.includes(c)));
@@ -1020,6 +1170,20 @@ function applyAction(s: SimState, a: Action): void {
       log(`Seekers cleared ${curseOf(c!).name}`);
       return;
     }
+    case "railStop": {
+      const c = activeCurses(s, t).find((x) => x.card === a.card && x.key === RAIL_TYCOON);
+      must(c && ph !== "found", "No Rail Tycoon in force");
+      if (a.manual) {
+        // A finished journey stays until the next move.
+        const onTrip = s.seeker.trip && t < s.seeker.trip.arrive;
+        must(!onTrip && !railDue(s, t).includes(c!), "The app counts the stops on this journey");
+        drawRail(s, 1, log);
+      } else {
+        must(railDue(s, t).includes(c!), "No new stop yet");
+        payRail(s, t, log);
+      }
+      return;
+    }
     case "reorder": {
       must(s.hider.reorder, "Reordering needs the Curse of the Prophet");
       const top = s.deck.slice(0, 10);
@@ -1049,6 +1213,7 @@ function applyAction(s: SimState, a: Action): void {
       }
       const min = sized(curseOf(c!).values![0], s.config.size);
       s.frozenUntil = t + min * 60;
+      payRail(s, t, log, true);
       // On transit, they get off at the next stop; on foot, they stop here.
       if (s.seeker.trip) {
         const { pos, leg } = tripPosition(s.seeker.trip, t);
@@ -1090,9 +1255,11 @@ function applyAction(s: SimState, a: Action): void {
       return;
     case "giveUp":
       must(ph === "seeking" || ph === "endgame", "The seekers can only give up while seeking");
+      payRail(s, t, log);
       s.foundAt = t;
       s.gaveUp = true;
       log("Seekers gave up. The hider wins the round.");
+      logRolls(s, log);
       return;
     case "search": {
       must(ph === "seeking" || ph === "endgame", "Nothing to search for yet");
@@ -1100,8 +1267,10 @@ function applyAction(s: SimState, a: Action): void {
       const distM = haversine(a.pos, hiderPos);
       s.searches.push({ at: t, pos: a.pos, distM });
       if (distM <= s.config.foundRadiusM) {
+        payRail(s, t, log);
         s.foundAt = t;
         log("Seekers found the hider!");
+        logRolls(s, log);
       } else {
         log("Seekers searched a spot: nobody there.");
       }

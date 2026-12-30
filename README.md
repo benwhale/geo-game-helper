@@ -160,6 +160,13 @@ game clock you can pause, speed up (up to 60x) or skip forward.
   the rest (a photo, push-ups, a queue) to the players. The computer hider
   only casts the curses that make sense without a person. Card text comes
   from players' transcriptions; see `docs/research.md`.
+* **Draft Expert deck:** Expert Mode games deal a draft of the Expert deck
+  unless you untick it before starting. It has 100 cards in the home game's
+  proportions: the twelve Expert curses whose text is known, Random Time
+  Bonuses, 45-minute bonuses, no 5-minute ones, and home game cards for the
+  rest. Most counts are estimates; "What's in the draft deck" on the start
+  screen says which. To add a card as it turns up, see the top of
+  `src/core/sim/expert.ts`.
 * **Ending:** the round ends when you find the hider, or when the seekers
   press **Give up and reveal the hider** (twice). The result shows the
   hider's total time with bonuses and their final hand, and **Play again**

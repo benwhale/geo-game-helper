@@ -1,5 +1,6 @@
 import type { GameSize } from "../game";
 import { EXPANSION1_CURSES } from "./expansion1";
+import { EXPERT_CURSES } from "./expert";
 
 /**
  * The 24 curses of the Hide and Seek home game deck, transcribed from the
@@ -44,6 +45,12 @@ export type CurseCost =
   | { kind: "roll"; failOn: number[] }
   /** The seekers' next question earns the hider nothing. */
   | { kind: "freeQuestion" }
+  /** The hider holds this many fewer cards for the rest of the round. */
+  | { kind: "handSize"; n: number }
+  /** Everything in hand except time bonuses. */
+  | { kind: "discardNonTime" }
+  /** One other card, picked at random. */
+  | { kind: "discardRandom" }
   /** Something the players check themselves (a photo, a maze, a place). */
   | { kind: "manual" };
 
@@ -386,7 +393,7 @@ export const CURSES: CurseInfo[] = [
   },
 ];
 
-export const CURSE_BY_KEY = new Map([...CURSES, ...EXPANSION1_CURSES].map((c) => [c.key, c]));
+export const CURSE_BY_KEY = new Map([...CURSES, ...EXPANSION1_CURSES, ...EXPERT_CURSES].map((c) => [c.key, c]));
 
 /** Costs paid with cards, which a Discard Me can cover whole. */
 export const costsCards = (c: CurseCost) => c.kind.startsWith("discard");
@@ -410,91 +417,6 @@ export function curseTextAllSizes(c: CurseInfo): { text: string; cost: string } 
   const show = (v: Sized) => `S ${v[0]} / M ${v[1]} / L ${v[2]}`;
   return { text: fill(c.text, c.values, show), cost: fill(c.costText, c.values, show) };
 }
-
-/**
- * Expert Mode expansion (season 20): 50 cards, on sale from Nebula since
- * 25 Nov 2026. No card list is public yet. "store" cards are legible in the
- * store's product photos (store.nebula.tv/products/jet-lag-the-game-expert-mode-expansion-pack);
- * "episode" cards are as shown on screen in season 20, and the home-game
- * printing may word them differently.
- * Recorded for reference, not shuffled into the simulator's deck.
- */
-export const EXPERT_CURSES_SEEN: {
-  name: string;
-  text: string;
-  costText: string;
-  source: "store" | "episode";
-}[] = [
-  {
-    name: "Curse of the Pocketwatch",
-    text:
-      "For the rest of the round, during any card draw, you may keep as many time bonuses as you wish. In instances where the hider may keep multiple cards, the choice to keep multiple time bonuses counts as one card kept.",
-    costText: "Reduce your hand size by 1.",
-    source: "store",
-  },
-  {
-    name: "Curse of the Sandman",
-    text: "Remove everything other than time bonuses from the deck for the rest of the round.",
-    costText: "Discard everything in your hand other than time bonuses.",
-    source: "store",
-  },
-  {
-    name: "Curse of the Bermuda Triangle",
-    text:
-      "Seekers may only ask photo and radar questions until they get a hit.",
-    costText: "While this curse is active, any radar may be asked as many times as you wish, at a cost of draw 2 keep 1. There is no penalty for a miss.",
-    source: "episode",
-  },
-  {
-    name: "Curse of the Rail Tycoon",
-    text:
-      "Draw and keep one card for every station the seekers stop at before they next disembark.",
-    costText: "Discard one random card.",
-    source: "episode",
-  },
-  {
-    name: "Curse of Rochambeau",
-    text:
-      "Seekers may not disembark their train until they defeat the hider in a game of Rock-Paper-Scissors. You may attempt a game in between each stop on the train.",
-    costText: "Discard at least 30 minutes worth of time bonuses.",
-    source: "episode",
-  },
-  {
-    name: "Curse of the Connoisseur",
-    text:
-      "Choose a question category. For the rest of the round, you may draw (not keep) an additional card when the seekers ask a question from that category.",
-    costText: "Discard a card.",
-    source: "episode",
-  },
-  {
-    name: "Curse of the Thirsty Toad",
-    text:
-      "For the rest of the round, the seekers must submerge their hand in water whenever they ask a question. The water cannot be traveling with them.",
-    costText: "Discard two curses.",
-    source: "episode",
-  },
-  {
-    name: "Curse of the Beholder",
-    text:
-      "For the rest of the round, all non-photo questions allow you to keep an extra card.",
-    costText: "Photo questions are free for the rest of the round.",
-    source: "episode",
-  },
-  {
-    name: "Curse of the Snack Zone",
-    text:
-      "Before asking another question, the seekers must acquire a snack created in the country they're playing in, and—without colluding—use the same one-word adjective to describe it. They may make an attempt every 15 minutes, but may never re-use words.",
-    costText: "Eat a snack created in the country you're playing in.",
-    source: "episode",
-  },
-  {
-    name: "Curse of Fortuna",
-    text:
-      "For the rest of the round, you may roll a die after answering a question, but before drawing cards. If you roll a four or above, your reward is doubled. If you roll a three or below, you get no reward. You do not need to roll the die.",
-    costText: "Discard a random card.",
-    source: "episode",
-  },
-];
 
 /** Question categories Spotty Memory rolls over, in die order. */
 export function spottyCategories(ruleset: "standard" | "expert", size: GameSize): string[] {
