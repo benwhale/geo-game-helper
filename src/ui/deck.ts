@@ -24,12 +24,15 @@ export interface CardFaceOptions {
   /** Flip in when first shown. */
   flip?: boolean;
   dim?: boolean;
+  /** What a Random Time Bonus rolled, once the round is over. */
+  rolled?: number;
   onclick?: () => void;
   label?: string;
 }
 
 /** Short title: minutes for a time bonus, the name otherwise. */
-export function cardTitle(c: CardType, size: GameSize): string {
+export function cardTitle(c: CardType, size: GameSize, rolled?: number): string {
+  if (c.dice) return rolled !== undefined ? `+${rolled} min` : `+${sized(c.dice[0], size)} to ${sized(c.dice[c.dice.length - 1], size)} min`;
   if (c.percent) return `+${c.percent}%`;
   return c.kind === "time" ? `+${c.minutes![size]} min` : c.name.replace(/^Curse of (the )?/i, "");
 }
@@ -48,14 +51,15 @@ export function cardFace(id: number, o: CardFaceOptions): HTMLElement {
       type: o.onclick ? "button" : undefined,
       onclick: o.onclick,
       "aria-pressed": o.onclick ? String(!!o.selected) : undefined,
-      "aria-label": o.label ?? `${KIND_LABEL[c.kind]}: ${c.kind === "time" ? cardTitle(c, o.size) : c.name}`,
+      "aria-label": o.label ?? `${KIND_LABEL[c.kind]}: ${c.kind === "time" ? cardTitle(c, o.size, o.rolled) : c.name}`,
       title: o.full ? undefined : body,
     },
     el("div", { class: "band" }, icon(KIND_ICON[c.kind]), el("span", {}, KIND_LABEL[c.kind])),
-    el("div", { class: "title" }, cardTitle(c, o.size)),
+    el("div", { class: "title" }, cardTitle(c, o.size, o.rolled)),
     c.kind === "curse" ? el("div", { class: "sub" }, "Curse of the") : null,
-    el("div", { class: "text" }, c.kind === "time" ? `Counts if it's in your hand when you're found.` : body),
+    el("div", { class: "text" }, c.kind === "time" && !c.dice ? `Counts if it's in your hand when you're found.` : body),
     curse ? el("div", { class: "cost" }, el("strong", {}, "Cost: "), curse.cost) : null,
+    o.full && c.draft ? el("div", { class: "muted", style: "padding:0 10px 10px" }, `Draft card. ${c.draft}`) : null,
     o.badge ? el("span", { class: "badge" }, o.badge) : null,
   );
 }
@@ -150,6 +154,12 @@ function curseNeeds(c: CardType, size: GameSize): PlayNeeds | null {
       return { n: 0, what: `(the seekers must be within ${sized(cost.miles, size)} miles)` };
     case "seekersAway":
       return { n: 0, what: `(the seekers must be ${sized(cost.miles, size)}+ miles away)` };
+    case "discardRandom":
+      return { n: 0, what: "One other card from your hand is discarded at random." };
+    case "discardNonTime":
+      return { n: 0, what: "Casting it discards everything in your hand except time bonuses." };
+    case "handSize":
+      return { n: 0, what: "Casting it lowers your hand limit by one for the rest of the round." };
     default:
       return null;
   }

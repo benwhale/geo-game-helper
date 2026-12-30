@@ -8,11 +8,13 @@ import { describeQuestion, MissingFeaturesError, type Question } from "../core/q
 import type { WalkOptions } from "../core/router";
 import { fetchWeather, thinPoints, WEATHER_METRICS } from "../core/weather";
 import { botActions, botCardPlays, stationStops, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
-import { MOVE_MIN, POWERUPS, type Category } from "../core/sim/cards";
-import { costsCards, curseText, sized } from "../core/sim/curses";
+import { CARD_BY_KEY, expertDeck, MOVE_MIN, POWERUPS, type Category } from "../core/sim/cards";
+import { costsCards, curseText, sized, spottyCategories } from "../core/sim/curses";
 import { DISCARD_ME, TIME_TRAP } from "../core/sim/expansion1";
+import { CONNOISSEUR, EXPERT_CURSES, EXPERT_CURSES_WITHOUT_TEXT, EXPERT_DRAFT, FORTUNA, RAIL_TYCOON } from "../core/sim/expert";
 import {
   activeCurses,
+  canAskAgain,
   curseBlocksQuestion,
   curseBonusMin,
   curseOf,
@@ -25,7 +27,12 @@ import {
   positionOf,
   replay,
   safeUrl,
+  hasPocketwatch,
+  keepError,
+  keepSlots,
   NO_HAND_LIMIT,
+  railDue,
+  rolledMin,
   totalBonusMin,
   trapBonusMin,
   trapsReached,
@@ -106,7 +113,11 @@ export function createSim(host: SimHost) {
   let pickFor: { card: number; as?: number; discard: number[]; key: string; cards: number[]; template: string } | null = null;
   /** Shuffle Expansion Pack Vol. 1 into new games. */
   let newExpansion = loadJson<boolean>("expansion1") === true;
+  /** Deal the draft Expert deck in new Expert Mode games. */
+  let newExpertDeck = loadJson<boolean>("expert-deck") !== false;
   let photoDraft: PhotoAnswer = {};
+  /** Fortuna: roll for the reward of the answer being sent. */
+  let gamble = false;
   let busy = false;
   let lastSig = "";
   let importText = "";
@@ -371,6 +382,7 @@ export function createSim(host: SimHost) {
       if (haversine(seeker.pos, hider) <= game.config.foundRadiusM) dispatch({ type: "search", pos: seeker.pos }, "seeker");
     }
     for (const tr of trapsReached(s, t)) if (dispatch({ type: "springTrap", card: tr.card }, "system")) break;
+    for (const c of railDue(s, t)) if (dispatch({ type: "railStop", card: c.card }, "system")) break;
     // Re-render the panel when something visible changes on its own.
     const q = openQuestion(s);
     const sig = [ph, activeCurses(s, t).length, s.frozenUntil !== undefined && t < s.frozenUntil, q?.id, q?.status, q?.deadline !== undefined && t > q.deadline, s.seeker.trip && t >= s.seeker.trip.arrive, s.hider.trip && t >= s.hider.trip.arrive].join("|");
@@ -381,6 +393,13 @@ export function createSim(host: SimHost) {
   }
   setInterval(tick, 500);
 
+  /** The Fortuna choice for an answer a person sends, used once. */
+  function rollIt(): boolean | undefined {
+    const on = gamble && game?.config.hider === "human" && activeCurses(s!, now()).some((c) => c.key === FORTUNA);
+    gamble = false;
+    return on || undefined;
+  }
+
   async function answerWeather(q: SimQuestion) {
     if (!s || q.question?.type !== "weather") return;
     const metric = WEATHER_METRICS.find((m) => m.key === (q.question as { metric: string }).metric)!;
@@ -389,7 +408,7 @@ export function createSim(host: SimHost) {
       const [v] = await fetchWeather([pos], metric);
       if (!Number.isFinite(v)) throw new Error("no reading");
       const seekerValue = (q.question as { seekerValue: number }).seekerValue;
-      dispatch({ type: "answer", qid: q.id, answer: v > seekerValue ? "higher" : "lower", hiderValue: v }, "hider");
+      dispatch({ type: "answer", qid: q.id, answer: v > seekerValue ? "higher" : "lower", hiderValue: v, gamble: rollIt() }, "hider");
     } catch (e) {
       host.setStatus(`Weather lookup for the hider failed: ${(e as Error).message}`, true);
     }
@@ -470,6 +489,7 @@ export function createSim(host: SimHost) {
       foundRadiusM: 30,
       walk: host.walkOpts(),
       expansion1: newExpansion || undefined,
+      deck: set.ruleset === "expert" && newExpertDeck ? expertDeck().map((c) => c.id) : undefined,
     };
     game = { config, actions: [] };
     view = newHider === "computer" ? "seeker" : view;
@@ -546,6 +566,7 @@ export function createSim(host: SimHost) {
         }),
         el("span", {}, "Add Expansion Pack Vol. 1 to the deck (80 more cards, 50 of them curses)"),
       ),
+      st.settings.ruleset === "expert" ? expertDeckChoice() : null,
       el(
         "button",
         { class: "primary wide", onclick: startGame, disabled: !st.feed || !st.settings.origin },
@@ -578,6 +599,46 @@ export function createSim(host: SimHost) {
           },
         },
         "Load game code",
+      ),
+    );
+  }
+
+  /** Switch for the draft Expert deck, with what is known and what is estimated. */
+  function expertDeckChoice(): HTMLElement {
+    const deck = expertDeck();
+    const curses = deck.filter((c) => CARD_BY_KEY.get(c.key)!.kind === "curse").length;
+    return el(
+      "div",
+      {},
+      el(
+        "label",
+        { class: "check" },
+        el("input", {
+          type: "checkbox",
+          checked: newExpertDeck,
+          onchange: (e: Event) => saveJson("expert-deck", (newExpertDeck = (e.target as HTMLInputElement).checked)),
+        }),
+        el("span", {}, `Deal the draft Expert deck (${deck.length} cards; many of the counts are estimates). Untick for the home game deck.`),
+      ),
+      el(
+        "details",
+        {},
+        el("summary", {}, "What's in the draft deck"),
+        el(
+          "ul",
+          { class: "legs" },
+          EXPERT_DRAFT.map((d) =>
+            el(
+              "li",
+              {},
+              `${d.count} × ${CARD_BY_KEY.get(d.key)!.name} `,
+              el("span", { class: "muted" }, `${d.basis === "estimate" ? "Estimated count" : "Reported count"}: ${d.why}.`),
+            ),
+          ),
+          el("li", {}, `${EXPERT_CURSES.length} Expert curses, one of each `, el("span", { class: "muted" }, `Text seen in season 20 or the store photos: ${EXPERT_CURSES.map((c) => c.name.replace(/^Curse of (the )?/, "")).join(", ")}.`)),
+          el("li", {}, `${curses - EXPERT_CURSES.length} home game curses `, el("span", { class: "muted" }, "Estimated: they fill the deck up to the home game's 24 curses until more Expert ones are known.")),
+        ),
+        el("div", { class: "muted" }, `Left out because their card text isn't known: ${EXPERT_CURSES_WITHOUT_TEXT.map((n) => n.replace(/^Curse of (the )?/, "")).join(", ")}.`),
       ),
     );
   }
@@ -739,7 +800,7 @@ export function createSim(host: SimHost) {
     const open = openQuestion(s!);
     const seeker = positionOf(s!, "seeker", t);
     const menu = questionMenu(game!.config.size, game!.config.ruleset, app().sets, host.stationSetKey());
-    const available = menu.filter((m) => !s!.asked.includes(m.template) && !s!.banned.some((b) => b.template === m.template));
+    const available = menu.filter((m) => (!s!.asked.includes(m.template) || canAskAgain(s!, t, m)) && !s!.banned.some((b) => b.template === m.template));
     const cats = [...new Set(available.map((m) => m.category))];
     if (askCategory && !cats.includes(askCategory)) askCategory = "";
     const items = available.filter((m) => m.category === askCategory);
@@ -921,6 +982,8 @@ export function createSim(host: SimHost) {
                 ? `${c.questionsLeft} more question${c.questionsLeft === 1 ? "" : "s"}`
               : c.answersLeft !== undefined
                 ? `${c.answersLeft} more answer${c.answersLeft === 1 ? "" : "s"}`
+                : c.category
+                  ? `${CATEGORY_LABEL[c.category as Category]} questions, rest of the run`
                 : c.disabled
                   ? `${CATEGORY_LABEL[c.disabled as Category] ?? c.disabled} disabled now`
                   : d.kind === "restOfRun"
@@ -936,6 +999,10 @@ export function createSim(host: SimHost) {
             info.ruling ? el("div", { class: "muted" }, info.ruling) : null,
             forSeeker && d.kind === "untilCleared"
               ? el("button", { class: "link", onclick: () => dispatch({ type: "clearCurse", card: c.card }, "seeker") }, "Cleared")
+              : null,
+            // On a journey the app counts the stops itself.
+            c.key === RAIL_TYCOON && !s!.seeker.trip
+              ? el("button", { class: "link", onclick: () => dispatch({ type: "railStop", card: c.card, manual: true }, forSeeker ? "seeker" : "hider") }, "The seekers stopped at a station: the hider draws one")
               : null,
             forSeeker && c.key === "curse-long-shot"
               ? el(
@@ -1088,6 +1155,15 @@ export function createSim(host: SimHost) {
       return el("div", { class: "card banner" }, ...parts.filter((x): x is HTMLElement => x !== null));
     }
     const canLie = s!.curses.some((c) => c.key === "curse-trickster" && !c.used && tricksterCovers(s!, c, q));
+    if (activeCurses(s!, t).some((c) => c.key === FORTUNA))
+      parts.push(
+        el(
+          "label",
+          { class: "check" },
+          el("input", { type: "checkbox", checked: gamble, onchange: (e: Event) => (gamble = (e.target as HTMLInputElement).checked) }),
+          el("span", {}, "Roll for the reward (Fortuna): 4 or more doubles it, 3 or less earns nothing"),
+        ),
+      );
     if (q.deadline !== undefined)
       parts.push(el("div", { class: t > q.deadline ? "status error" : "muted" }, `Answer by ${formatTime(q.deadline)}`));
     if (q.category === "photo") {
@@ -1147,7 +1223,7 @@ export function createSim(host: SimHost) {
             class: "primary",
             disabled: !safeUrl(photoDraft.image, true),
             onclick: () => {
-              if (dispatch({ type: "answer", qid: q.id, answer: null, photo: { ...photoDraft } }, "hider") === null) photoDraft = {};
+              if (dispatch({ type: "answer", qid: q.id, answer: null, photo: { ...photoDraft }, gamble: rollIt() }, "hider") === null) photoDraft = {};
             },
           },
           "Send photo",
@@ -1158,7 +1234,7 @@ export function createSim(host: SimHost) {
               {
                 disabled: !safeUrl(photoDraft.image, true),
                 onclick: () => {
-                  if (dispatch({ type: "answer", qid: q.id, answer: null, photo: { ...photoDraft }, lie: true }, "hider") === null) photoDraft = {};
+                  if (dispatch({ type: "answer", qid: q.id, answer: null, photo: { ...photoDraft }, lie: true, gamble: rollIt() }, "hider") === null) photoDraft = {};
                 },
               },
               "Send it as my false photo (Trickster)",
@@ -1185,13 +1261,13 @@ export function createSim(host: SimHost) {
         err ? el("div", { class: "status error" }, err) : el("div", { style: "font-weight:600;margin:4px 0" }, `Your true answer: ${shown}`),
         el(
           "button",
-          { class: "primary", disabled: answer === undefined, onclick: () => dispatch({ type: "answer", qid: q.id, answer: answer ?? null }, "hider") },
+          { class: "primary", disabled: answer === undefined, onclick: () => dispatch({ type: "answer", qid: q.id, answer: answer ?? null, gamble: rollIt() }, "hider") },
           "Send answer",
         ),
         canLie && answer !== undefined && lieFor(answer) !== undefined
           ? el(
               "button",
-              { onclick: () => dispatch({ type: "answer", qid: q.id, answer: lieFor(answer!)!, lie: true }, "hider") },
+              { onclick: () => dispatch({ type: "answer", qid: q.id, answer: lieFor(answer!)!, lie: true, gamble: rollIt() }, "hider") },
               `Lie: answer "${lieFor(answer) ?? "not in reach"}" (Trickster)`,
             )
           : null,
@@ -1323,6 +1399,29 @@ export function createSim(host: SimHost) {
         cancel,
       );
     }
+    if (p.key === CONNOISSEUR)
+      return el(
+        "div",
+        { class: "card banner" },
+        el("strong", {}, "Curse of the Connoisseur: choose a category"),
+        el("div", { class: "muted" }, "You draw one more card (without keeping more) for every question in it."),
+        el(
+          "div",
+          { class: "row" },
+          spottyCategories(game!.config.ruleset, size).map((c) =>
+            el(
+              "button",
+              {
+                onclick: () => {
+                  if (dispatch({ type: "play", card: p.card, as: p.as, discard: p.discard, category: c as Category }, "hider") === null) (done(), host.render());
+                },
+              },
+              CATEGORY_LABEL[c as Category],
+            ),
+          ),
+        ),
+        cancel,
+      );
     // Empty Mind lists each kind of card once, in a fixed order, so it doesn't show the draw order.
     const from = [...s!.deck].sort((a, b) => a - b);
     const copies = new Map<string, number[]>();
@@ -1433,7 +1532,7 @@ export function createSim(host: SimHost) {
             "div",
             { class: "card banner draw-reveal" },
             el("strong", {}, `You drew ${d.cards.length} card${d.cards.length === 1 ? "" : "s"}`),
-            el("div", { class: "muted" }, d.keep === d.cards.length ? "Tap Keep to add them to your hand." : `Tap the ${d.keep === 1 ? "one" : d.keep} to keep. The rest go to the discard pile.`),
+            el("div", { class: "muted" }, d.keep === d.cards.length ? "Tap Keep to add them to your hand." : `Tap the ${d.keep === 1 ? "one" : d.keep} to keep. ${hasPocketwatch(s!) ? "All the time bonuses you keep count as one (Pocketwatch). " : ""}The rest go to the discard pile.`),
             el(
               "div",
               { class: "cards" },
@@ -1446,7 +1545,11 @@ export function createSim(host: SimHost) {
                   onclick: () => {
                     if (keepSel.has(id)) keepSel.delete(id);
                     else {
-                      if (keepSel.size >= d.keep) keepSel.delete([...keepSel][0]);
+                      // Over the number to keep: the first one tapped gives way (with the Pocketwatch, one that isn't a time bonus).
+                      while (keepSel.size && keepSlots(s!, [...keepSel, id]) > d.keep) {
+                        const kept = [...keepSel];
+                        keepSel.delete((hasPocketwatch(s!) ? kept.find((c) => cardType(c).kind !== "time") : undefined) ?? kept[0]);
+                      }
                       keepSel.add(id);
                     }
                     host.render();
@@ -1458,13 +1561,13 @@ export function createSim(host: SimHost) {
               "button",
               {
                 class: "primary wide",
-                disabled: d.keep !== d.cards.length && keepSel.size !== d.keep,
+                disabled: d.keep !== d.cards.length && keepError(s!, [...keepSel]) !== null,
                 onclick: () => {
                   const keep = d.keep === d.cards.length ? d.cards : [...keepSel];
                   if (dispatch({ type: "keep", cards: keep }, "hider") === null) keepSel = new Set();
                 },
               },
-              d.keep === d.cards.length ? "Keep" : `Keep ${keepSel.size} of ${d.keep}`,
+              d.keep === d.cards.length ? "Keep" : hasPocketwatch(s!) ? `Keep ${keepSel.size}` : `Keep ${keepSel.size} of ${d.keep}`,
             ),
           )
         : null,
@@ -1514,7 +1617,7 @@ export function createSim(host: SimHost) {
         return host.render();
       }
       const discard = payWith !== undefined ? [payWith] : dup ? others.slice(1) : others;
-      if (["curse-gilded-inquiry", "curse-empty-mind"].includes(effect.key)) {
+      if (["curse-gilded-inquiry", "curse-empty-mind", CONNOISSEUR].includes(effect.key)) {
         pickFor = { card: id, as, discard, key: effect.key, cards: [], template: "" };
         return host.render();
       }
@@ -1687,7 +1790,7 @@ export function createSim(host: SimHost) {
           (s.hider.zone ? ` The zone was ${s.hider.zone.name}.` : ""),
       ),
       s.hider.hand.length
-        ? el("div", {}, el("div", { class: "muted" }, "The hider's hand:"), el("div", { class: "cards" }, s.hider.hand.map((id) => cardFace(id, { size, flip: true }))))
+        ? el("div", {}, el("div", { class: "muted" }, "The hider's hand:"), el("div", { class: "cards" }, s.hider.hand.map((id) => cardFace(id, { size, flip: true, rolled: rolledMin(s!, id) }))))
         : null,
       el(
         "div",
@@ -1702,6 +1805,7 @@ export function createSim(host: SimHost) {
     if (!game) return;
     newHider = game.config.hider;
     newExpansion = !!game.config.expansion1;
+    if (game.config.ruleset === "expert") newExpertDeck = !!game.config.deck;
     game = null;
     s = null;
     focus = null;

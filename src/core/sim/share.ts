@@ -1,4 +1,5 @@
 import { gunzipSync, gzipSync, strFromU8, strToU8 } from "fflate";
+import { KEY_BY_ID } from "./cards";
 import type { Action, SimConfig } from "./game";
 
 /** Everything needed to rebuild a game anywhere. */
@@ -56,7 +57,8 @@ export function isSavedGame(g: unknown): g is SavedGame {
     isNum(c.foundRadiusM) &&
     !!c.walk &&
     typeof c.walk === "object" &&
-    (c.expansion1 === undefined || typeof c.expansion1 === "boolean");
+    (c.expansion1 === undefined || typeof c.expansion1 === "boolean") &&
+    (c.deck === undefined || (Array.isArray(c.deck) && c.deck.every((id) => KEY_BY_ID.has(id)) && new Set(c.deck).size === c.deck.length));
   return (
     configOk &&
     x.actions.every(

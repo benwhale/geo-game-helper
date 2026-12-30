@@ -5,7 +5,9 @@ import { haversine, offset, type LatLon } from "../geo";
 import type { GtfsFeed, Timetable } from "../gtfs";
 import { answerFor, type Question } from "../questions";
 import {
+  averageMin,
   cardType,
+  hasPocketwatch,
   hideEnd,
   isPositive,
   openQuestion,
@@ -18,8 +20,9 @@ import {
   type SimZone,
 } from "./game";
 import { POWERUPS, rng, type Category } from "./cards";
-import { costsCards, sized, type CurseInfo } from "./curses";
+import { costsCards, sized, spottyCategories, type CurseInfo } from "./curses";
 import { DISCARD_ME, NOTHING, TIME_TRAP } from "./expansion1";
+import { CONNOISSEUR, RAIL_TYCOON } from "./expert";
 import { randomReplacement, type MenuItem } from "./menu";
 import { planTrip } from "./travel";
 
@@ -92,6 +95,7 @@ function cardValue(id: number, s: SimState): number {
   const c = cardType(id);
   // A percentage card, for a round of about two hours.
   if (c.percent) return c.percent * 1.2;
+  if (c.dice) return averageMin(c.dice, s.config.size);
   if (c.kind === "time") return c.minutes![s.config.size];
   if (c.key === POWERUPS.duplicate) return 8;
   if (c.key === POWERUPS.veto || c.key === POWERUPS.randomize) return 3;
@@ -115,7 +119,15 @@ export function bestCards(ids: number[], n: number, s: SimState): number[] {
  */
 export function botCardActions(s: SimState): ActionBody[] {
   const d = s.hider.pendingDraws[0];
-  if (d) return [{ type: "keep", cards: bestCards(d.cards, d.keep, s) }];
+  if (d) {
+    const plain = bestCards(d.cards, d.keep, s);
+    if (!hasPocketwatch(s)) return [{ type: "keep", cards: plain }];
+    // With the Pocketwatch every time bonus drawn takes one place.
+    const isTime = (c: number) => cardType(c).kind === "time";
+    const all = [...d.cards.filter(isTime), ...bestCards(d.cards.filter((c) => !isTime(c)), d.keep - 1, s)];
+    const worth = (cards: number[]) => cards.reduce((a, c) => a + cardValue(c, s), 0);
+    return [{ type: "keep", cards: all.length >= d.keep && worth(all) > worth(plain) ? all : plain }];
+  }
   // It must be played before anything else, discards included (botCardPlays does).
   if (s.hider.hand.some((c) => cardType(c).key === "curse-empty-mind")) return [];
   const over = s.hider.hand.length - s.hider.maxHand;
@@ -288,7 +300,7 @@ export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: Menu
       const info = cardType(card).curse;
       if (!info || info.computer === false) continue;
       const others = hand.filter((c) => c !== card);
-      const body = curseCast(s, card, info, others, menu);
+      const body = curseCast(s, card, info, others, menu, t);
       if (body && allowed(s, t, body)) return [body];
     }
   }
@@ -296,8 +308,10 @@ export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: Menu
 }
 
 /** The play action for casting a curse, paying its cost with the weakest cards, or null. */
-function curseCast(s: SimState, card: number, info: CurseInfo, others: number[], menu: MenuItem[]): ActionBody | null {
+function curseCast(s: SimState, card: number, info: CurseInfo, others: number[], menu: MenuItem[], t: number): ActionBody | null {
   const cost = info.cost;
+  // Worth a card only while the seekers are riding.
+  if (info.key === RAIL_TYCOON && !positionOf(s, "seeker", t).riding) return null;
   const discardMe = costsCards(cost) ? others.find((c) => cardType(c).key === DISCARD_ME) : undefined;
   const cheap = cheapest(others, s).filter((c) => cardType(c).key !== NOTHING);
   let discard: number[] = [];
@@ -347,8 +361,18 @@ function curseCast(s: SimState, card: number, info: CurseInfo, others: number[],
       // Only worth it with little to lose.
       if (others.reduce((a, c) => a + cardValue(c, s), 0) > 6) return null;
       break;
+    case "discardNonTime":
+      if (others.filter((c) => cardType(c).kind !== "time").reduce((a, c) => a + cardValue(c, s), 0) > 6) return null;
+      break;
     default:
       break;
+  }
+  if (info.key === CONNOISSEUR) {
+    // The category with the most questions still to come.
+    const cat = (c: string) => (c === "transit-line" ? "matching" : c);
+    const left = (c: string) => menu.filter((m) => cat(m.category) === c && !s.asked.includes(m.template)).length;
+    const category = [...spottyCategories(s.config.ruleset, s.config.size)].sort((a, b) => left(b) - left(a))[0] as Category;
+    return { type: "play", card, discard, category };
   }
   if (info.key === "curse-gilded-inquiry") {
     const left = menu.filter((m) => !s.asked.includes(m.template) && !s.banned.some((b) => b.template === m.template) && !s.gilded.length);

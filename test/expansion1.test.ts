@@ -3,7 +3,7 @@ import { buildTimetable } from "../src/core/gtfs";
 import { DEFAULT_WALK } from "../src/core/router";
 import { gtfsFeatureSets } from "../src/core/features";
 import { offset } from "../src/core/geo";
-import { cardText, CARD_BY_KEY, fullDeck, POWERUPS } from "../src/core/sim/cards";
+import { cardText, CARD_TYPES, fullDeck, POWERUPS } from "../src/core/sim/cards";
 import { curseText } from "../src/core/sim/curses";
 import { DISCARD_ME, EXPANSION1_CARDS, EXPANSION1_CURSES, NOTHING, TIME_TRAP } from "../src/core/sim/expansion1";
 import {
@@ -67,7 +67,7 @@ describe("Expansion Pack Vol. 1 deck", () => {
     expect(deck).toHaveLength(180);
     expect(deck.slice(0, 100)).toEqual(fullDeck());
     expect(EXPANSION1_CURSES).toHaveLength(50);
-    expect(new Set(deck.map((c) => c.key)).size).toBe(CARD_BY_KEY.size);
+    expect(new Set(deck.map((c) => c.key)).size).toBe(CARD_TYPES.length + EXPANSION1_CARDS.length);
     const added = EXPANSION1_CARDS.filter((c) => c.kind !== "curse").map((c) => [c.key, c.count]);
     expect(Object.fromEntries(added)).toEqual({
       "time-6": 4, "time-percent-5": 4, "time-percent-10": 4, "discard3-draw4": 4, "draw2-expand2": 2, "discard-me": 2, nothing: 5, "time-trap": 5,

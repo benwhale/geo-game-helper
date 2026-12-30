@@ -1,5 +1,6 @@
 import type { GameSize, Ruleset } from "../game";
 import { DISCARD3, EXPAND2, EXPANSION1_CARDS } from "./expansion1";
+import { CORE_CURSES_KEPT, EXPERT_BLOCKS, EXPERT_CURSE_COUNT, EXPERT_CURSES, EXPERT_DRAFT, EXPERT_NEW_CARDS } from "./expert";
 import { CURSES, curseText, curseTextAllSizes, sized, type CurseInfo, type Sized } from "./curses";
 
 /**
@@ -24,6 +25,10 @@ export interface CardType {
   minutes?: Record<GameSize, number>;
   /** Percentage time bonuses: this share of the hiding time instead of minutes. */
   percent?: number;
+  /** Minutes for each face of a die rolled at the end of the round (Random Time Bonus). */
+  dice?: Sized[];
+  /** What is still an estimate on this card (draft Expert deck). */
+  draft?: string;
   /** Printed text with sized values, as [small, medium, large] for {i}. */
   values?: Sized[];
   /** Full curse data, for curses. */
@@ -33,37 +38,13 @@ export interface CardType {
 /** A card's text with the numbers for this game size. */
 export function cardText(c: CardType, size: GameSize): string {
   if (c.percent) return `Adds ${c.percent}% of your hiding time, not counting other bonuses, if it is in your hand at the end of the round.`;
-  if (c.kind === "time") return `Adds ${c.minutes![size]} minutes to your hiding time if it is in your hand at the end of the round.`;
+  if (c.kind === "time" && c.minutes) return `Adds ${c.minutes![size]} minutes to your hiding time if it is in your hand at the end of the round.`;
   if (c.curse) {
     const t = curseText(c.curse, size);
     return `${t.text} Casting cost: ${t.cost}`;
   }
   return c.text.replace(/\{(\d+)\}/g, (_, i) => String(c.values?.[Number(i)] ? sized(c.values[Number(i)], size) : "?"));
 }
-
-/**
- * Expert Mode (season 20) cards other than curses, as far as they are known.
- * "episode" cards are as shown on screen in season 20; the home-game
- * printing may differ. Recorded for reference only: the simulator still
- * deals the home-game deck, and these are not shuffled into it.
- */
-export const EXPERT_CARDS_SEEN: {
-  name: string;
-  kind: "time" | "powerup";
-  text: string;
-  source: "store" | "episode";
-  /** What is still unknown about the card. */
-  notes?: string;
-}[] = [
-  {
-    name: "Random Time Bonus",
-    kind: "time",
-    text: "1: 10 minutes, 2: 20 minutes, 3: 30 minutes, 4: 40 minutes, 5: 50 minutes, 6: 60 minutes",
-    source: "episode",
-    notes:
-      "Roll one die for its value at the end of the round (averages 35 minutes). The episode shows one set of values, presumably for the large game; small and medium values and the number of copies are unknown.",
-  },
-];
 
 /** Minutes a Move gives the hider to settle into a new zone. */
 export const MOVE_MIN: Sized = [10, 20, 60];
@@ -156,7 +137,7 @@ export const CARD_TYPES: CardType[] = [
   })),
 ];
 
-export const CARD_BY_KEY = new Map([...CARD_TYPES, ...EXPANSION1_CARDS].map((c) => [c.key, c]));
+export const CARD_BY_KEY = new Map([...CARD_TYPES, ...EXPANSION1_CARDS, ...EXPERT_NEW_CARDS].map((c) => [c.key, c]));
 
 /** One physical card: its position in the full deck list and its type key. */
 export interface Card {
@@ -172,6 +153,36 @@ export function fullDeck(expansion1 = false): Card[] {
   const out: Card[] = [];
   for (const t of expansion1 ? [...CARD_TYPES, ...EXPANSION1_CARDS] : CARD_TYPES) for (let i = 0; i < t.count; i++) out.push({ id: out.length, key: t.key });
   return out;
+}
+
+const EXPERT_ID_BASE = 1000;
+/** Ids kept for each kind of Expert card, more than any deck will hold. */
+const EXPERT_BLOCK_SIZE = 50;
+const expertId = (key: string, copy: number) => EXPERT_ID_BASE + EXPERT_BLOCKS[key] * EXPERT_BLOCK_SIZE + copy;
+
+/** Every card id any deck can use, and its type key. */
+export const KEY_BY_ID = new Map<number, string>([
+  ...fullDeck(true).map((c): [number, string] => [c.id, c.key]),
+  ...Object.keys(EXPERT_BLOCKS).flatMap((key) => Array.from({ length: EXPERT_BLOCK_SIZE }, (_, i): [number, string] => [expertId(key, i), key])),
+]);
+
+/**
+ * The draft Expert Mode deck, unshuffled (see expert.ts for what is known and
+ * what is estimated). Home game cards keep their ids. The list goes into the
+ * game's config, so a game keeps the deck it was started with.
+ */
+export function expertDeck(): Card[] {
+  const core = fullDeck();
+  const kept = CORE_CURSES_KEPT.slice(0, Math.max(0, EXPERT_CURSE_COUNT - EXPERT_CURSES.length));
+  const counts: [string, number][] = [
+    ...EXPERT_DRAFT.map((d): [string, number] => [d.key, d.count]),
+    ...EXPERT_CURSES.map((c): [string, number] => [c.key, 1]),
+    ...kept.map((key): [string, number] => [key, 1]),
+  ];
+  return counts.flatMap(([key, count]) => {
+    const own = core.filter((c) => c.key === key).slice(0, count);
+    return [...own, ...Array.from({ length: count - own.length }, (_, i) => ({ id: expertId(key, i), key }))];
+  });
 }
 
 /** mulberry32: small seeded RNG so a game replays identically everywhere. */
