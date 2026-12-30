@@ -455,7 +455,10 @@ export function trapReachedAt(s: SimState, tr: TimeTrap, t: number): number | nu
     for (const p of l.path)
       // A ride's points are its stops, so those match exactly: the stop next door isn't this station.
       if (p.t >= tr.at && p.t <= t && near(p, l.mode === "ride" && tr.stops.length ? 5 : TRAP_RADIUS_M)) return p.t;
-  return t >= tr.at && near(positionOf(s, "seeker", t).pos, TRAP_RADIUS_M) ? t : null;
+  // Riding past nearby isn't a visit: the ride's own stops, checked above, decide that.
+  const here = positionOf(s, "seeker", t);
+  if (here.riding && tr.stops.length) return null;
+  return t >= tr.at && near(here.pos, TRAP_RADIUS_M) ? t : null;
 }
 
 /** Unsprung traps the seekers have visited or ridden through by time t. */

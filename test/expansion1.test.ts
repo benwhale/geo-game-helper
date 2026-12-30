@@ -189,7 +189,7 @@ describe("Expansion Pack Vol. 1 review fixes", () => {
     // A bus at the stop across the road, 30 m off, isn't at this station.
     const other = { ...trip, legs: [{ ...trip.legs[0], path: path.map((p) => ({ ...offset(p, 0, 30), t: p.t })) }] };
     const s2 = ok(ok(seeking([trap]), at, { type: "play", card: trap, zone, stops }), pass - 300, { type: "travel", who: "seeker", trip: other }, "seeker");
-    expect(trapsReached(s2, pass + 900)).toEqual([]);
+    for (const dt of [-5, -1, 0, 1, 5, 900]) expect(trapsReached(s2, pass + dt)).toEqual([]);
   });
 
   it("settles after a Move by the zone's new size, and holds Long Shot guesses until then", () => {
