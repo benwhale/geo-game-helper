@@ -120,11 +120,14 @@ export type ActionBody =
       discard?: number[];
       /** Questions chosen: three to ban (Drained Brain), or one secret one (Gilded Inquiry). */
       ban?: { template: string; category: Category; label: string }[];
-      /** Cards chosen from the deck, in order (Empty Mind, Prophet). */
+      /** Cards chosen from the deck (Empty Mind). */
       pick?: number[];
-      /** Station for a Time Trap. */
+      /** Station for a Time Trap, and where its stops and platforms are. */
       zone?: SimZone;
+      stops?: LatLon[];
     }
+  /** The new order of the top of the deck, once the Prophet is paid for. */
+  | { type: "reorder"; pick: number[] }
   /** The hider predicts the next question (Soothsayer). */
   | { type: "predict"; template: string; label: string }
   /** The seekers guess the hider's station (Long Shot). */
@@ -179,6 +182,8 @@ export interface SimState {
     bonusScale: number;
     /** No more draws this round (Empty Mind). */
     noDraws: boolean;
+    /** The Prophet is cast and the top ten cards still need an order. */
+    reorder: boolean;
     /** Can move in the endgame, and the seekers see them (Untethered Spirit). */
     untethered: boolean;
   };
@@ -198,8 +203,8 @@ export interface SimState {
   curses: CastCurse[];
   /** Questions banned by the Curse of the Drained Brain. */
   banned: { template: string; label: string }[];
-  /** The next question asked at or after this time earns the hider nothing (Impressionable Consumer). */
-  freeFrom: number | null;
+  /** The next question asked at or after this time earns the hider nothing (Impressionable Consumer, Gilded Inquiry): one each. */
+  freeQuestions: { from: number; curse: string }[];
   endgameAt?: number;
   /** When the round ended: the hider was found, or the seekers gave up. */
   foundAt?: number;
@@ -214,6 +219,8 @@ export interface SimState {
 export interface TimeTrap {
   card: number;
   zone: SimZone;
+  /** The station's stops and platforms: grouped bus stops can be far from the station's point. */
+  stops: LatLon[];
   at: number;
   /** When the seekers sprang it, and the minutes it gave. */
   sprungAt?: number;
@@ -295,6 +302,7 @@ export function initialState(config: SimConfig, realNow = 0): SimState {
       zoneScale: 1,
       bonusScale: 1,
       noDraws: false,
+      reorder: false,
       untethered: false,
       pendingDraws: [],
       moving: null,
@@ -311,7 +319,7 @@ export function initialState(config: SimConfig, realNow = 0): SimState {
     asked: [],
     curses: [],
     banned: [],
-    freeFrom: null,
+    freeQuestions: [],
     traps: [],
     gilded: [],
     prediction: null,
@@ -440,18 +448,19 @@ export const trapBonusMin = (s: SimState) => s.traps.reduce((a, x) => a + (x.bon
 /** Closer than this to a trapped station counts as visiting or passing through it. */
 export const TRAP_RADIUS_M = 60;
 
-/** Unsprung traps the seekers have visited or ridden through by time t. */
-export function trapsReached(s: SimState, t: number): TimeTrap[] {
-  const near = (tr: TimeTrap, p: LatLon) => haversine(p, tr.zone) <= TRAP_RADIUS_M;
-  const here = positionOf(s, "seeker", t).pos;
-  return s.traps.filter(
-    (tr) =>
-      tr.sprungAt === undefined &&
-      t >= tr.at &&
-      (near(tr, here) ||
-        !!s.seeker.trip?.legs.some((l) => l.path.some((p) => p.t >= tr.at && p.t <= t && near(tr, p)))),
-  );
+/** When the seekers first visited or rode through a trap by time t, or null. */
+export function trapReachedAt(s: SimState, tr: TimeTrap, t: number): number | null {
+  const near = (p: LatLon, m: number) => [tr.zone, ...tr.stops].some((x) => haversine(p, x) <= m);
+  for (const l of s.seeker.trip?.legs ?? [])
+    for (const p of l.path)
+      // A ride's points are its stops, so those match exactly: the stop next door isn't this station.
+      if (p.t >= tr.at && p.t <= t && near(p, l.mode === "ride" && tr.stops.length ? 5 : TRAP_RADIUS_M)) return p.t;
+  return t >= tr.at && near(positionOf(s, "seeker", t).pos, TRAP_RADIUS_M) ? t : null;
 }
+
+/** Unsprung traps the seekers have visited or ridden through by time t. */
+export const trapsReached = (s: SimState, t: number): TimeTrap[] =>
+  s.traps.filter((tr) => tr.sprungAt === undefined && trapReachedAt(s, tr, t) !== null);
 
 /** All the hider's bonus minutes if the round ended at t: hand, curses and traps. */
 export const totalBonusMin = (s: SimState, t: number) => timeBonusMin(s, t) + curseBonusMin(s) + trapBonusMin(s);
@@ -629,10 +638,6 @@ function castCurse(
     const n = Math.min(3, s.deck.length);
     must(picks.length === n && new Set(picks).size === n && picks.every((c) => s.deck.includes(c)), `Choose ${n} cards from the deck`);
   }
-  if (info.key === "curse-prophet") {
-    const top = s.deck.slice(0, 10);
-    must(picks.length === top.length && top.every((c) => picks.includes(c)), "Put all of the top ten cards in order");
-  }
   // A Duplicate stands in for the curse it copies; the copied card stays in hand.
   removeFromHand(s, [a.card, ...paid]);
   s.discardPile.push(...paid);
@@ -659,7 +664,7 @@ function castCurse(
   s.curses.push(c);
   const txt = curseText(info, s.config.size);
   log(`Hider cast ${info.name}: ${txt.text}`);
-  if (cost.kind === "freeQuestion") s.freeFrom = t;
+  if (cost.kind === "freeQuestion") s.freeQuestions.push({ from: t, curse: info.name });
   if (info.key === "curse-drained-brain") {
     s.banned.push(...a.ban!.map((q) => ({ template: q.template, label: q.label })));
     log(`Banned for the rest of the run: ${a.ban!.map((q) => q.label).join(", ")}.`);
@@ -693,7 +698,8 @@ function castCurse(
       log(`Hider took ${picks.map(cardName).join(", ")} from the deck`, "hider");
       break;
     case "curse-prophet":
-      s.deck = [...picks, ...s.deck.slice(picks.length)];
+      // The cost is paid before the cards are seen; the order comes in a reorder action.
+      s.hider.reorder = s.deck.length > 0;
       break;
     case "curse-open-mind":
       s.hider.maxHand = NO_HAND_LIMIT;
@@ -745,9 +751,15 @@ function onAsk(s: SimState, q: SimQuestion, t: number, log: (text: string, visib
   if (q.status === "vetoed") q.mustRandomize = undefined;
 }
 
+/** Once the Prophet is cast, nothing is drawn or played until the cards are in order. */
+function prophetFirst(s: SimState) {
+  must(!s.hider.reorder, "Put the top ten cards in order first (Curse of the Prophet)");
+}
+
 /** Empty Mind is played the moment it's chosen, before any other card. */
 function emptyMindFirst(s: SimState) {
   must(!s.hider.hand.some((c) => cardType(c).key === EMPTY_MIND), "Play the Curse of the Empty Mind first: it must be played immediately");
+  prophetFirst(s);
 }
 
 /** Whether a question is one of the three asked after this Trickster (swapped questions count with the original). */
@@ -832,6 +844,7 @@ function applyAction(s: SimState, a: Action): void {
     case "answer": {
       const q = s.questions.find((x) => x.id === a.qid);
       must(q && q.status === "pending", "No such question waiting for an answer");
+      prophetFirst(s);
       q!.status = "answered";
       q!.answeredAt = t;
       q!.answer = a.answer;
@@ -849,9 +862,10 @@ function applyAction(s: SimState, a: Action): void {
       }
       log(`Hider answered ${q!.label}${q!.category === "photo" ? " with a photo" : `: ${a.answer ?? "not in reach"}`}`);
       const rule = drawRule(s.config.ruleset, q!.category, isPositive(a.answer));
-      if (s.freeFrom !== null && q!.askedAt >= s.freeFrom) {
-        s.freeFrom = null;
-        log("Free question (Curse of the Impressionable Consumer): the hider draws nothing.", "hider");
+      const free = s.freeQuestions.findIndex((x) => q!.askedAt >= x.from);
+      if (free >= 0) {
+        const [{ curse }] = s.freeQuestions.splice(free, 1);
+        log(`Free question (${curse}): the hider draws nothing.`, "hider");
         return;
       }
       if (q!.rewards === 0) return;
@@ -949,7 +963,8 @@ function applyAction(s: SimState, a: Action): void {
           must(a.zone && Number.isFinite(a.zone.lat) && Number.isFinite(a.zone.lon), "Choose a station for the trap");
           removeFromHand(s, [a.card]);
           const { station, name, lat, lon } = a.zone!;
-          s.traps.push({ card: a.card, zone: { station, name, lat, lon }, at: t });
+          const stops = (a.stops ?? []).filter((p) => Number.isFinite(p?.lat) && Number.isFinite(p?.lon)).map((p) => ({ lat: p.lat, lon: p.lon }));
+          s.traps.push({ card: a.card, zone: { station, name, lat, lon }, stops, at: t });
           log(`Hider placed a Time Trap at ${name}.`);
           return;
         }
@@ -1002,6 +1017,15 @@ function applyAction(s: SimState, a: Action): void {
       log(`Seekers cleared ${curseOf(c!).name}`);
       return;
     }
+    case "reorder": {
+      must(s.hider.reorder, "Reordering needs the Curse of the Prophet");
+      const top = s.deck.slice(0, 10);
+      must(a.pick.length === top.length && top.every((c) => a.pick.includes(c)), "Put all of the top ten cards in order");
+      s.deck = [...a.pick, ...s.deck.slice(top.length)];
+      s.hider.reorder = false;
+      log("Hider reordered the top of the deck", "hider");
+      return;
+    }
     case "predict":
       must(activeCurses(s, t).some((c) => c.key === "curse-soothsayer"), "Predicting needs the Curse of the Soothsayer");
       must(!openQuestion(s), "Answer the open question first");
@@ -1012,10 +1036,11 @@ function applyAction(s: SimState, a: Action): void {
     case "guessStation": {
       const c = activeCurses(s, t).find((x) => x.card === a.card && x.key === "curse-long-shot");
       must(c && !c.used, "No Long Shot guess to make");
+      must(s.hider.zone && ph !== "moving", "The hider is changing zone: wait to guess");
       c!.used = true;
       c!.clearedAt = t;
-      const z = s.hider.zone;
-      if (z && (z.station === a.zone.station || haversine(z, a.zone) < 1)) {
+      const z = s.hider.zone!;
+      if ((z.station === a.zone.station || haversine(z, a.zone) < 1)) {
         log(`Seekers guessed ${a.zone.name}: that is the hider's station!`);
         return;
       }
@@ -1035,8 +1060,10 @@ function applyAction(s: SimState, a: Action): void {
       const tr = s.traps.find((x) => x.card === a.card && x.sprungAt === undefined);
       must(tr, "No such trap");
       must(ph !== "found", "The round is over");
-      tr!.bonusMin = trapValue(s, tr!, t);
-      tr!.sprungAt = t;
+      // Worth what it was when they got there, however late the app noticed.
+      const when = trapReachedAt(s, tr!, t) ?? t;
+      tr!.bonusMin = trapValue(s, tr!, when);
+      tr!.sprungAt = when;
       s.discardPile.push(a.card);
       log(`Seekers sprang the Time Trap at ${tr!.zone.name}: the hider gains ${tr!.bonusMin} minutes.`);
       return;
@@ -1047,7 +1074,7 @@ function applyAction(s: SimState, a: Action): void {
       s.hider.trip = null;
       // The seekers stay frozen for the Move's full time even if the hider settles early.
       if (t >= s.hider.moving!.until) s.hider.moving = null;
-      if (haversine(s.hider.pos, a.zone) > s.config.zoneRadiusM) s.hider.pos = { lat: a.zone.lat, lon: a.zone.lon };
+      if (haversine(s.hider.pos, a.zone) > zoneRadiusM(s)) s.hider.pos = { lat: a.zone.lat, lon: a.zone.lon };
       s.hider.zone = a.zone;
       log(`Hider's new zone is ${a.zone.name}.`, "hider");
       log("Hider has settled into a new zone. Seekers, carry on.");

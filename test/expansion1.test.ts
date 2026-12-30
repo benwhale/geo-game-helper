@@ -160,9 +160,88 @@ describe("Expansion Pack Vol. 1 cards", () => {
     expect(trapsReached(s, mid.t - 60)).toEqual([]);
     expect(trapsReached(s, mid.t + 1)).toHaveLength(1);
     // 31 minutes: two steps of 4 in a small game.
+    // Pressed by hand with no recorded pass, 31 minutes on: two steps of 4 in a small game.
+    const byHand = ok({ ...s, seeker: { ...s.seeker, trip: null, pos: ORIGIN } }, t1 + 10 + 31 * 60, { type: "springTrap", card: trap }, "seeker");
+    expect(totalBonusMin(byHand, t1 + 9999)).toBe(8);
+    // The train passed within the first 15 minutes, so it's worth nothing yet.
     s = ok(s, t1 + 10 + 31 * 60, { type: "springTrap", card: trap }, "system");
-    expect(totalBonusMin(s, t1 + 9999)).toBe(8);
+    expect(totalBonusMin(s, t1 + 9999)).toBe(0);
     expect(run(s, t1 + 9000, { type: "springTrap", card: trap }, "system").error).not.toBeNull();
+  });
+});
+
+describe("Expansion Pack Vol. 1 review fixes", () => {
+  it("springs a trap at a stop far from its station's point, valued when they passed", () => {
+    const trap = id(TIME_TRAP);
+    const centre = offset(bravo, 0, 5000);
+    const stops = [offset(centre, -70, 0), offset(centre, 70, 0)];
+    const zone = { station: 50, name: "Echo", ...centre };
+    const at = t1 + 10;
+    const pass = at + 16 * 60;
+    const path = [{ ...offset(stops[0], -2000, 0), t: pass - 300 }, { ...stops[0], t: pass }, { ...offset(stops[0], 9000, 0), t: pass + 1800 }];
+    const trip = { depart: pass - 300, arrive: pass + 1800, legs: [{ mode: "ride" as const, label: "1", from: "", to: "", path }] };
+    let s = ok(seeking([trap]), at, { type: "play", card: trap, zone, stops });
+    s = ok(s, pass - 300, { type: "travel", who: "seeker", trip }, "seeker");
+    expect(trapsReached(s, pass - 60)).toEqual([]);
+    expect(trapsReached(s, pass + 60)).toHaveLength(1);
+    // Noticed after the 30 minute step, passed after the 15 minute one.
+    expect(ok(s, pass + 1500, { type: "springTrap", card: trap }, "system").traps[0].bonusMin).toBe(4);
+    // A bus at the stop across the road, 30 m off, isn't at this station.
+    const other = { ...trip, legs: [{ ...trip.legs[0], path: path.map((p) => ({ ...offset(p, 0, 30), t: p.t })) }] };
+    const s2 = ok(ok(seeking([trap]), at, { type: "play", card: trap, zone, stops }), pass - 300, { type: "travel", who: "seeker", trip: other }, "seeker");
+    expect(trapsReached(s2, pass + 900)).toEqual([]);
+  });
+
+  it("settles after a Move by the zone's new size, and holds Long Shot guesses until then", () => {
+    const settle = (key: string, pay: number[], east: number) => {
+      const curse = id(key);
+      const move = id(POWERUPS.move);
+      let s = ok(seeking([curse, move, ...pay]), t1 + 10, { type: "play", card: curse, discard: pay });
+      s = ok(s, t1 + 20, { type: "play", card: move });
+      s = ok(s, t1 + 30, { type: "place", who: "hider", pos: offset(bravo, east, 0) });
+      return ok(s, t1 + 40, { type: "moveDone", zone }).hider.pos;
+    };
+    expect(settle("curse-tiny-home", [], 300).lon).toBeCloseTo(bravo.lon, 8);
+    expect(settle("curse-prosperous-home", [id("time-5")], 500).lon).toBeCloseTo(offset(bravo, 500, 0).lon, 8);
+    const shot = id("curse-long-shot");
+    const move = id(POWERUPS.move);
+    let s = ok(seeking([shot, move]), t1 + 5, { type: "place", who: "seeker", pos: offset(bravo, 1000, 0) }, "seeker");
+    s = ok(s, t1 + 10, { type: "play", card: shot });
+    s = ok(s, t1 + 20, { type: "play", card: move });
+    expect(run(s, t1 + 30, { type: "guessStation", card: shot, zone }, "seeker").error).toMatch(/changing zone/);
+  });
+
+  it("gives one free question per curse, named after it", () => {
+    const g = id("curse-gilded-inquiry");
+    const c = id("curse-impressionable-consumer");
+    const r = radars[4];
+    let s = ok(seeking([g, c]), t1 + 10, { type: "play", card: g, ban: [{ template: r.template, category: r.category, label: r.label }] });
+    s = ok(s, t1 + 11, { type: "play", card: c });
+    s = ok(s, t1 + 12, { type: "clearCurse", card: c }, "seeker");
+    const draws = [0, 1, 2].map((i) => {
+      s = ask(s, t1 + 20 + i * 10, i);
+      s = ok(s, t1 + 25 + i * 10, { type: "answer", qid: `q${i}`, answer: "no" });
+      return s.hider.pendingDraws.length;
+    });
+    expect(draws).toEqual([0, 0, 1]);
+    expect(s.log.some((l) => l.text.includes("Free question (Curse of the Gilded Inquiry)"))).toBe(true);
+  });
+
+  it("the computer doesn't swap cards when it can't draw", () => {
+    const feedZones: BotContext = { tt, sets, zones: [], difficulty: null };
+    const s = seeking([id(POWERUPS.discard1), id("time-1")], { ...config, hider: "computer" });
+    expect(botCardPlays(s, feedZones, t1 + 60, menu)).toHaveLength(1);
+    s.hider.noDraws = true;
+    expect(botCardPlays(s, feedZones, t1 + 60, menu)).toEqual([]);
+  });
+
+  it("Discard Me pays for the Drained Brain without losing the hand", () => {
+    const d = id("curse-drained-brain");
+    const me = id(DISCARD_ME);
+    const cats = [...new Map(menu.map((m) => [m.category === "transit-line" ? "matching" : m.category, m])).values()].slice(0, 3);
+    const ban = cats.map((m) => ({ template: m.template, category: m.category, label: m.label }));
+    const s = ok(seeking([d, me, id("time-5")]), t1 + 10, { type: "play", card: d, discard: [me], ban });
+    expect(s.hider.hand).toEqual([id("time-5")]);
   });
 });
 
@@ -195,8 +274,13 @@ describe("Expansion Pack Vol. 1 curses", () => {
     const pay = [id("time-1"), id("time-1", 1)];
     let s = seeking([p, ...pay]);
     const pick = s.deck.slice(0, 10).reverse();
-    expect(run(s, t1 + 10, { type: "play", card: p, discard: pay, pick: pick.slice(1) }).error).toMatch(/top ten/);
-    s = ok(s, t1 + 10, { type: "play", card: p, discard: pay, pick });
+    expect(run(s, t1 + 5, { type: "reorder", pick }).error).toMatch(/Prophet/);
+    s = ok(s, t1 + 10, { type: "play", card: p, discard: pay });
+    expect(s.hider.hand).toEqual([]);
+    const asked = ask(s, t1 + 11, 0);
+    expect(run(asked, t1 + 12, { type: "answer", qid: "q0", answer: "no" }).error).toMatch(/order first/);
+    expect(run(s, t1 + 12, { type: "reorder", pick: pick.slice(1) }).error).toMatch(/top ten/);
+    s = ok(s, t1 + 12, { type: "reorder", pick });
     expect(s.deck.slice(0, 10)).toEqual(pick);
   });
 

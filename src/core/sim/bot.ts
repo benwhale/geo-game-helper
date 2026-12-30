@@ -2,7 +2,7 @@ import type { Zone } from "../candidates";
 import type { ZoneDifficulty } from "../difficulty";
 import type { FeatureSet } from "../features";
 import { haversine, offset, type LatLon } from "../geo";
-import type { Timetable } from "../gtfs";
+import type { GtfsFeed, Timetable } from "../gtfs";
 import { answerFor, type Question } from "../questions";
 import {
   cardType,
@@ -68,6 +68,10 @@ export function planHide(s: SimState, ctx: BotContext): ActionBody | null {
     trip = planTrip(ctx.tt, s.config.origin, zone, s.config.startTime, s.config.walk, { toName: zone.name });
   return { type: "travel", who: "hider", trip };
 }
+
+/** Where a station's own stops and platforms are, for a Time Trap. */
+export const stationStops = (feed: GtfsFeed, station: number): LatLon[] =>
+  feed.stops.filter((x) => x.station === station).map((x) => ({ lat: x.lat, lon: x.lon }));
 
 /** Nearest eligible station to a point, as a zone centre. */
 export function nearestZone(p: LatLon, zones: Zone[]): SimZone | null {
@@ -257,7 +261,7 @@ export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: Menu
       .sort((a, b) => haversine(a, from) - haversine(b, from))
       .slice(0, 8);
     const z = near[Math.floor(rand() * near.length)];
-    if (z) return [{ type: "play", card: trap, zone: { station: z.station, name: z.name, lat: z.lat, lon: z.lon } }];
+    if (z) return [{ type: "play", card: trap, zone: { station: z.station, name: z.name, lat: z.lat, lon: z.lon }, stops: stationStops(ctx.tt.feed, z.station) }];
   }
 
   // Discard / Draw when there are weak cards to swap.
@@ -267,7 +271,8 @@ export function botCardPlays(s: SimState, ctx: BotContext, t: number, menu: Menu
     [POWERUPS.discard1, 1],
   ] as const) {
     const card = ofKey(key);
-    if (card === undefined) continue;
+    // Nothing to draw after Empty Mind, so swapping would only lose cards.
+    if (card === undefined || s.hider.noDraws) continue;
     const weak = cheapest(
       hand.filter((c) => c !== card && cardValue(c, s) <= 2 && (cardType(c).kind !== "curse" || cardType(c).curse!.computer === false)),
       s,

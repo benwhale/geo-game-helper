@@ -7,7 +7,7 @@ import { formatDuration, formatTime } from "../core/gtfs";
 import { describeQuestion, MissingFeaturesError, type Question } from "../core/questions";
 import type { WalkOptions } from "../core/router";
 import { fetchWeather, thinPoints, WEATHER_METRICS } from "../core/weather";
-import { botActions, botCardPlays, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
+import { botActions, botCardPlays, stationStops, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
 import { MOVE_MIN, POWERUPS, type Category } from "../core/sim/cards";
 import { costsCards, curseText, sized } from "../core/sim/curses";
 import { DISCARD_ME, TIME_TRAP } from "../core/sim/expansion1";
@@ -99,8 +99,10 @@ export function createSim(host: SimHost) {
   /** Draws already shown, so their cards flip in only once. */
   const seenDraws = new Set<string>();
   /** Drained Brain being cast: the card played, and the questions picked so far by category. */
-  let banPick: { card: number; as?: number; picks: Record<string, string> } | null = null;
-  /** Gilded Inquiry, Empty Mind or Prophet being cast: what is picked so far. */
+  let banPick: { card: number; as?: number; discard?: number[]; picks: Record<string, string> } | null = null;
+  /** The Prophet's new order so far. */
+  let order: number[] = [];
+  /** Gilded Inquiry or Empty Mind being cast: what is picked so far. */
   let pickFor: { card: number; as?: number; discard: number[]; key: string; cards: number[]; template: string } | null = null;
   /** Shuffle Expansion Pack Vol. 1 into new games. */
   let newExpansion = loadJson<boolean>("expansion1") === true;
@@ -1055,6 +1057,10 @@ export function createSim(host: SimHost) {
   }
   let giveUpArmed = 0;
 
+  /** Whether the category has another question to swap to. */
+  const canSwap = (q: SimQuestion) =>
+    !!randomReplacement(questionMenu(game!.config.size, game!.config.ruleset, app().sets, host.stationSetKey()), s!.asked, q, Math.random);
+
   function hiderAnswerCard(q: SimQuestion): HTMLElement {
     const t = now();
     const hand = s!.hider.hand;
@@ -1074,7 +1080,7 @@ export function createSim(host: SimHost) {
       dispatch({ type: "randomize", qid: q.id, card, replacement }, "hider");
     };
     const menu = questionMenu(game!.config.size, game!.config.ruleset, app().sets, host.stationSetKey());
-    if (q.mustRandomize && randomReplacement(menu, s!.asked, q, Math.random)) {
+    if (q.mustRandomize && canSwap(q)) {
       parts.push(
         el("div", { class: "muted" }, "The Curse of the Chasm randomizes this question. It costs no card."),
         el("button", { class: "primary", onclick: () => swap() }, "Swap the question"),
@@ -1246,7 +1252,43 @@ export function createSim(host: SimHost) {
     );
   }
 
-  /** Gilded Inquiry's secret question, Empty Mind's three cards or the Prophet's new order. */
+  /** The Prophet, once cast and paid for: put the top ten cards in order. */
+  function prophetPicker(): HTMLElement | null {
+    if (!s!.hider.reorder) return (order = []), null;
+    const size = game!.config.size;
+    const top = s!.deck.slice(0, 10);
+    order = order.filter((c) => top.includes(c));
+    const send = (pick: number[]) => {
+      if (dispatch({ type: "reorder", pick }, "hider") === null) ((order = []), host.render());
+    };
+    return el(
+      "div",
+      { class: "card banner" },
+      el("strong", {}, "Curse of the Prophet: reorder the top of the deck"),
+      el("div", { class: "muted" }, "Tap the cards in the order they should be drawn, first card first."),
+      el("button", { class: "primary", disabled: order.length !== top.length, onclick: () => send([...order]) }, `Set the order (${order.length} of ${top.length})`),
+      el("button", { class: "link", onclick: () => send(top) }, "Leave them as they are"),
+      el(
+        "div",
+        { class: "cards", style: "margin-top:10px" },
+        top.map((id) => {
+          const at = order.indexOf(id);
+          return cardFace(id, {
+            size,
+            selected: at >= 0,
+            badge: at >= 0 ? String(at + 1) : undefined,
+            onclick: () => {
+              if (at >= 0) order.splice(at, 1);
+              else order.push(id);
+              host.render();
+            },
+          });
+        }),
+      ),
+    );
+  }
+
+  /** Gilded Inquiry's secret question or Empty Mind's three cards. */
   function castPicker(): HTMLElement | null {
     if (!pickFor || !s!.hider.hand.includes(pickFor.card)) return (pickFor = null);
     const p = pickFor;
@@ -1281,21 +1323,20 @@ export function createSim(host: SimHost) {
         cancel,
       );
     }
-    const prophet = p.key === "curse-prophet";
     // Empty Mind lists each kind of card once, in a fixed order, so it doesn't show the draw order.
-    const from = prophet ? s!.deck.slice(0, 10) : [...s!.deck].sort((a, b) => a - b);
+    const from = [...s!.deck].sort((a, b) => a - b);
     const copies = new Map<string, number[]>();
     for (const id of from) copies.set(cardType(id).key, [...(copies.get(cardType(id).key) ?? []), id]);
-    const n = prophet ? from.length : Math.min(3, from.length);
+    const n = Math.min(3, from.length);
     p.cards = p.cards.filter((c) => from.includes(c));
     return el(
       "div",
       { class: "card banner" },
-      el("strong", {}, prophet ? "Curse of the Prophet: reorder the top of the deck" : "Curse of the Empty Mind: choose three cards"),
+      el("strong", {}, "Curse of the Empty Mind: choose three cards"),
       el(
         "div",
         { class: "muted" },
-        prophet ? "Tap the cards in the order they should be drawn, first card first." : "Take any three cards from the deck; tap a card again for another copy. You draw no more cards this round.",
+        "Take any three cards from the deck; tap a card again for another copy. You draw no more cards this round.",
       ),
       el(
         "button",
@@ -1312,7 +1353,6 @@ export function createSim(host: SimHost) {
       el(
         "div",
         { class: "cards", style: "margin-top:10px" },
-        !prophet &&
           [...copies.values()].map((ids) => {
             const took = ids.filter((id) => p.cards.includes(id)).length;
             return cardFace(ids[0], {
@@ -1326,19 +1366,6 @@ export function createSim(host: SimHost) {
               },
             });
           }),
-        prophet && from.map((id) => {
-          const at = p.cards.indexOf(id);
-          return cardFace(id, {
-            size,
-            selected: at >= 0,
-            badge: at >= 0 ? String(at + 1) : undefined,
-            onclick: () => {
-              if (at >= 0) p.cards.splice(at, 1);
-              else if (p.cards.length < n) p.cards.push(id);
-              host.render();
-            },
-          });
-        }),
       ),
     );
   }
@@ -1443,6 +1470,7 @@ export function createSim(host: SimHost) {
         : null,
       banPicker(),
       castPicker(),
+      prophetPicker(),
       el("h2", {}, "Your hand"),
       over > 0 ? el("div", { class: "status error" }, `Over the limit: play or discard ${over}.`) : null,
       curseBonusMin(s!) ? el("div", { class: "muted" }, `Curse bonuses so far: +${Math.round(curseBonusMin(s!))} min.`) : null,
@@ -1482,18 +1510,18 @@ export function createSim(host: SimHost) {
       const as = dup ? others[0] : undefined;
       const effect = as !== undefined ? cardType(as) : c;
       if (effect.key === "curse-drained-brain") {
-        banPick = { card: id, as, picks: {} };
+        banPick = { card: id, as, discard: payWith !== undefined ? [payWith] : undefined, picks: {} };
         return host.render();
       }
       const discard = payWith !== undefined ? [payWith] : dup ? others.slice(1) : others;
-      if (["curse-gilded-inquiry", "curse-empty-mind", "curse-prophet"].includes(effect.key)) {
+      if (["curse-gilded-inquiry", "curse-empty-mind"].includes(effect.key)) {
         pickFor = { card: id, as, discard, key: effect.key, cards: [], template: "" };
         return host.render();
       }
       if (effect.key === TIME_TRAP) {
         host.pick("Click the station to trap", (p) => {
           const zone = nearestStation(p);
-          if (zone && dispatch({ type: "play", card: id, as, zone }, "hider") === null) {
+          if (zone && dispatch({ type: "play", card: id, as, zone, stops: stationStops(app().feed!, zone.station) }, "hider") === null) {
             selected.clear();
             focus = null;
           }
@@ -1554,7 +1582,7 @@ export function createSim(host: SimHost) {
       "div",
       { class: "card banner" },
       el("strong", {}, "Curse of the Drained Brain: ban three questions"),
-      el("div", { class: "muted" }, "Pick one question in each of three different categories. Casting it discards the rest of your hand."),
+      el("div", { class: "muted" }, `Pick one question in each of three different categories. ${banPick.discard ? "Discard Me pays the cost, so you keep the rest of your hand." : "Casting it discards the rest of your hand."}`),
       cats.map((cat) =>
         field(
           CATEGORY_LABEL[cat as Category] ?? cat,
@@ -1573,7 +1601,7 @@ export function createSim(host: SimHost) {
           disabled: chosen.length !== 3,
           onclick: () => {
             const ban = chosen.map(([, tpl]) => avail.find((m) => m.template === tpl)!).map((m) => ({ template: m.template, category: m.category, label: m.label }));
-            if (dispatch({ type: "play", card: banPick!.card, as: banPick!.as, ban }, "hider") === null) {
+            if (dispatch({ type: "play", card: banPick!.card, as: banPick!.as, discard: banPick!.discard, ban }, "hider") === null) {
               banPick = null;
               selected.clear();
             }
@@ -1630,7 +1658,7 @@ export function createSim(host: SimHost) {
             ),
           )
         : null,
-      q && (q.status === "pending" || q.mustRandomize) ? hiderAnswerCard(q) : q?.status === "travelling" ? el("div", { class: "muted" }, `Seekers are doing a ${q.label}.`) : null,
+      q && (q.status === "pending" || (q.mustRandomize && canSwap(q))) ? hiderAnswerCard(q) : q?.status === "travelling" ? el("div", { class: "muted" }, `Seekers are doing a ${q.label}.`) : null,
       cursesCard(false),
       trapsCard(false),
       predictCard(),
