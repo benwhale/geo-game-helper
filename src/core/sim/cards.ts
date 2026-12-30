@@ -41,6 +41,30 @@ export function cardText(c: CardType, size: GameSize): string {
   return c.text.replace(/\{(\d+)\}/g, (_, i) => String(c.values?.[Number(i)] ? sized(c.values[Number(i)], size) : "?"));
 }
 
+/**
+ * Expert Mode (season 20) cards other than curses, as far as they are known.
+ * "episode" cards are as shown on screen in season 20; the home-game
+ * printing may differ. Recorded for reference only: the simulator still
+ * deals the home-game deck, and these are not shuffled into it.
+ */
+export const EXPERT_CARDS_SEEN: {
+  name: string;
+  kind: "time" | "powerup";
+  text: string;
+  source: "store" | "episode";
+  /** What is still unknown about the card. */
+  notes?: string;
+}[] = [
+  {
+    name: "Random Time Bonus",
+    kind: "time",
+    text: "1: 10 minutes, 2: 20 minutes, 3: 30 minutes, 4: 40 minutes, 5: 50 minutes, 6: 60 minutes",
+    source: "episode",
+    notes:
+      "Roll one die for its value at the end of the round (averages 35 minutes). The episode shows one set of values, presumably for the large game; small and medium values and the number of copies are unknown.",
+  },
+];
+
 /** Minutes a Move gives the hider to settle into a new zone. */
 export const MOVE_MIN: Sized = [10, 20, 60];
 
