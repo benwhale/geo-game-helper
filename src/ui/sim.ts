@@ -214,9 +214,19 @@ export function createSim(host: SimHost) {
   async function adopt(g: SavedGame, msg: string) {
     game = g;
     save();
-    const st = app().settings;
-    const c = g.config;
-    Object.assign(st, {
+    useGameSettings();
+    app().tab = "play";
+    if (app().feed) await host.calculate();
+    rebuild();
+    resetPlay(false);
+    host.setStatus(msg);
+    host.render();
+  }
+
+  /** Point the planner at this game's place, day and zones, so that the timetable worked out is the game's. */
+  function useGameSettings() {
+    const c = game!.config;
+    Object.assign(app().settings, {
       size: c.size,
       ruleset: c.ruleset,
       date: `${c.date.slice(0, 4)}-${c.date.slice(4, 6)}-${c.date.slice(6, 8)}`,
@@ -226,12 +236,6 @@ export function createSim(host: SimHost) {
       origin: c.origin,
       zoneStations: c.zoneStations,
     });
-    app().tab = "play";
-    if (app().feed) await host.calculate();
-    rebuild();
-    resetPlay(false);
-    host.setStatus(msg);
-    host.render();
   }
 
   // -------------------------------------------------------------- state
@@ -1708,6 +1712,7 @@ export function createSim(host: SimHost) {
   let loadingTimetable = false;
   function loadTimetable() {
     loadingTimetable = true;
+    useGameSettings();
     host.render();
     void host
       .calculate()
@@ -2209,7 +2214,7 @@ export function createSim(host: SimHost) {
       { id: "answers", label: "Answers", n: s!.questions.length },
       { id: "more", label: "More" },
     ];
-    const missing = !zones().length ? el("div", { class: "status error" }, "This window hasn't loaded the timetable for this game yet. Open the planner from More and press Calculate.") : null;
+    const missing = !hiding() && !zones().length ? el("div", { class: "status error" }, "This window hasn't loaded the timetable for this game yet. Open the planner from More and press Calculate.") : null;
     const waiting = !hider && q?.status === "pending";
     const body = () => {
       if (tab === "curses") return curseCards();
