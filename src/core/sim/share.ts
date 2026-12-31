@@ -54,6 +54,7 @@ export function isSavedGame(g: unknown): g is SavedGame {
     isPoint(c.origin) &&
     ["all", "non-bus"].includes(c.zoneStations) &&
     ["computer", "human"].includes(c.hider) &&
+    (c.seeker === undefined || c.seeker === "human" || (c.seeker === "computer" && c.hider === "human")) &&
     isNum(c.foundRadiusM) &&
     !!c.walk &&
     typeof c.walk === "object" &&

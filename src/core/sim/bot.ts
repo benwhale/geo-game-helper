@@ -58,6 +58,18 @@ export function chooseZone(ctx: BotContext, seed: number, origin?: LatLon, minDi
   return ctx.zones[top[Math.floor(rng(seed ^ 0x5eed)() * top.length)]];
 }
 
+/** A random place to hide in a zone: well off the station, and still nearest to it if there is such a place. */
+export function hidingSpot(z: LatLon, radiusM: number, rand: () => number, ownZone: (p: LatLon) => boolean = () => true): LatLon {
+  let spot: LatLon = z;
+  for (let k = 0; k < 30; k++) {
+    const angle = rand() * 2 * Math.PI;
+    const r = (0.35 + 0.4 * rand()) * radiusM;
+    spot = offset(z, r * Math.sin(angle), r * Math.cos(angle));
+    if (ownZone(spot)) break;
+  }
+  return spot;
+}
+
 /** The opening move: the trip to a spot in the chosen zone. */
 export function planHide(s: SimState, ctx: BotContext): ActionBody | null {
   const zone = chooseZone(ctx, s.config.seed, s.config.origin, 2 * s.config.zoneRadiusM);

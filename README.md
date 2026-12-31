@@ -140,14 +140,25 @@ bottom, and one line says what to do now.
 * **Answers the app can't find:** if no photo or weather reading can be
   fetched for the computer, the question is given back and earns it nothing.
 
-* **Against the computer:** it picks one of the harder zones it can reach,
+* **Hunt the computer:** it picks one of the harder zones it can reach,
   rides there, hides somewhere in the zone and answers every question
   truthfully about 90 game seconds after you ask. It plays its cards too:
   it vetoes or randomizes a question whose "yes" would give a lot away,
   casts a curse at most every 15 game minutes once you've been seeking
   for 10, plays Draw 1, Expand 1 and Discard / Draw, and keeps curses over
   small time bonuses. It never plays Move.
-* **Against a person:** pick "A person" as the hider, then your side. Open
+* **Hide from the computer:** pick "You" under "Who hides?". Tap the map to
+  travel (or press **Pick for me**), then answer questions and play curses
+  while the computer seekers come after you on the real timetable. The green
+  area shows where they still think you could be. The clock stops whenever
+  you have something to decide. The seekers know only what a person in their
+  place would: your answers, where they have been and how warm each search
+  was. They ask every kind of question except photos and weather, which they
+  can't make use of. A curse with a task holds them up for about as long as
+  the task would take, and a few others slow every step; cards that do
+  nothing to a computer say so. They give up after 6, 9 or 18 hours (small, medium,
+  large). Their thinking is in `src/core/sim/seeker.ts`.
+* **Against a person:** pick "A friend" under "Who hides?", then your side. Open
   the page in a second tab or window and it joins the same game live. You can
   swap sides at the top of the screen, to play both yourself. The hider gets
   the true answer worked out for them and sends it.

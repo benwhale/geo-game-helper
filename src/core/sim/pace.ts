@@ -19,6 +19,34 @@ export function waitingUntil(s: SimState, t: number, answerDelayS: number): numb
   return ahead.length ? Math.min(...ahead) : null;
 }
 
+/** Game seconds a question takes to reach a hider who plays against the computer. */
+const ASKING_S = 60;
+
+/**
+ * Hiding from the computer: how far the clock can run before the hider has
+ * something to decide, or null when it is their move now. `next` is when
+ * the computer seekers act next.
+ */
+export function hiderWaitsUntil(s: SimState, t: number, next: number | null): number | null {
+  const ph = phase(s, t);
+  if (ph === "found") return null;
+  const trip = s.hider.trip && t < s.hider.trip.arrive ? s.hider.trip.arrive : null;
+  if (ph === "hiding") {
+    if (t >= hideEnd(s.config)) return t + 1; // about to start
+    return trip === null ? null : Math.min(trip, hideEnd(s.config));
+  }
+  if (ph === "moving") {
+    const until = s.hider.moving!.until;
+    if (s.hider.zone) return until;
+    return t >= until ? t + 1 : trip === null ? null : Math.min(trip, until);
+  }
+  if (s.hider.pendingDraws.length || s.hider.hand.length > s.hider.maxHand) return null;
+  const q = openQuestion(s);
+  if (q?.status === "pending") return t < q.askedAt + ASKING_S ? q.askedAt + ASKING_S : null;
+  const ahead = [next, s.seeker.trip?.arrive, meeting(s, t)].filter((x): x is number => typeof x === "number" && x > t);
+  return ahead.length ? Math.min(...ahead) : t + 30;
+}
+
 /** The computer counts its thinking time from when the question was asked. */
 const pendingSince = (q: { askedAt: number }) => q.askedAt;
 

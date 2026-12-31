@@ -642,9 +642,11 @@ async function calculate(forGame = false): Promise<boolean> {
   if (!s.origin) return fail("Set the hider's start point on the map first");
   // A game somewhere a hand-loaded timetable doesn't reach: use the server's instead.
   if (forGame && state.serverTimetables && state.feed && !state.feedArea && !state.feed.stations.some((x) => haversine(x, s.origin!) < 5000)) state.feed = null;
+  // The server may only have been out of reach when the page opened.
+  if (!state.feed && !state.serverTimetables) await checkServer();
   // With the app's server, timetables follow the start point and date.
   // A zip the user loaded themselves is never replaced.
-  if (state.serverTimetables && (!state.feed || state.feedArea) && !areaCovers(s.origin)) {
+  if (state.serverTimetables && (!state.feed || (state.feedArea && !areaCovers(s.origin)))) {
     if (!(await fetchAreaTimetables(s.origin))) return false;
   }
   if (!state.feed) return fail("Load a GTFS timetable first");
@@ -1572,18 +1574,21 @@ render();
 
 // Reload the last timetable so a page refresh mid-game keeps working.
 // Is this served by the app's own server, which can fetch timetables?
-const serverCheck = fetch("api/timetables")
-  .then(async (r) => {
-    if (!r.ok || !(r.headers.get("content-type") ?? "").includes("json")) return false;
-    const { regions } = (await r.json()) as { regions: { id: string; label: string }[] };
-    for (const { id, label } of regions) state.sourceLabels[id] = label;
-    return true;
-  })
-  .catch(() => false)
-  .then((ok) => {
-    state.serverTimetables = ok;
-    render();
-  });
+function checkServer(): Promise<void> {
+  return fetch("api/timetables")
+    .then(async (r) => {
+      if (!r.ok || !(r.headers.get("content-type") ?? "").includes("json")) return false;
+      const { regions } = (await r.json()) as { regions: { id: string; label: string }[] };
+      for (const { id, label } of regions) state.sourceLabels[id] = label;
+      return true;
+    })
+    .catch(() => false)
+    .then((ok) => {
+      state.serverTimetables = ok;
+      render();
+    });
+}
+const serverCheck = checkServer();
 
 loadFile("gtfs").then(async (f) => {
   await serverCheck;

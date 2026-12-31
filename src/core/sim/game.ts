@@ -40,6 +40,8 @@ export interface SimConfig {
   zoneStations: "all" | "non-bus";
   /** Who plays the hider. */
   hider: "computer" | "human";
+  /** Who plays the seekers: a person unless this says otherwise. Only against a human hider. */
+  seeker?: "computer" | "human";
   /** A search this close to the hider's spot finds them. */
   foundRadiusM: number;
   walk: WalkOptions;
@@ -194,6 +196,8 @@ export interface SimState {
     pendingDraws: { cards: number[]; keep: number }[];
     /** A Move in progress: the seekers are frozen from since until until (the card's fixed time). */
     moving: { since: number; until: number } | null;
+    /** The last Move played: answers from before it no longer say where the hider is. */
+    lastMove?: { at: number; until: number; from: SimZone };
     pausedS: number;
     /** Size of the zone against the usual radius (Tiny Home, Prosperous Home). */
     zoneScale: number;
@@ -1153,6 +1157,7 @@ function applyAction(s: SimState, a: Action): void {
           s.hider.hand = [];
           const until = t + sized(MOVE_MIN, s.config.size) * 60;
           s.hider.moving = { since: t, until };
+          s.hider.lastMove = { at: t, until, from: zone };
           s.hider.pausedS += until - t;
           s.hider.zone = null;
           log(`Hider played Move and is changing zone. Their station was ${zone.name}. Seekers must wait.`);
