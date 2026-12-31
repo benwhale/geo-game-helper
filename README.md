@@ -221,12 +221,14 @@ it runs wherever the app is served with Vite, including the Docker setup):
    Manchester or London game gets just its own region plus rail, since
    each region's feed already has the buses that cross its boundary.
 2. The server downloads each region's GTFS (at most once a day; BODS
-   updates daily), cuts it down to the game day and about 35 km around the
-   start (15 km small, 100 km large), and caches the result.
+   updates daily). A copy up to a week old is used at once while the
+   newer one downloads, so only the first game in an area waits. It cuts
+   it down to the game day and about 35 km around the start (15 km small,
+   100 km large), and caches the result.
 3. The app loads those small zips (London: 75 MB instead of 333 MB) and
    then fetches places from OpenStreetMap for the same area.
 
-Measured on a cloud machine: the first London game of the day took about
+Measured on a cloud machine: the first London game took about
 a minute on the server (most of it cutting the 1.6 GB of stop times), and
 later London games are ready in about 8 seconds. Downloads depend on your
 connection (London 333 MB, North West 245 MB, South East 420 MB).
