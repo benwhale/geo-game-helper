@@ -3,7 +3,7 @@ import type { ZoneDifficulty } from "../difficulty";
 import type { FeatureSet } from "../features";
 import { haversine, offset, type LatLon } from "../geo";
 import type { GtfsFeed, Timetable } from "../gtfs";
-import { answerFor, type Question } from "../questions";
+import { answerFor, MissingFeaturesError, type Question } from "../questions";
 import {
   averageMin,
   cardType,
@@ -149,6 +149,8 @@ export function computeAnswer(
   sets: Map<string, FeatureSet>,
 ): string | null | undefined {
   if (q.type === "weather") return undefined;
+  // Without the places, "out of reach" would be a guess.
+  if (q.type === "tentacles" && !sets.has(q.subject)) throw new MissingFeaturesError(q.subject);
   const pos = positionOf(s, "hider", t).pos;
   return answerFor(q, pos, sets, s.hider.zone?.station) as string | null;
 }
@@ -177,7 +179,7 @@ export function botActions(s: SimState, ctx: BotContext, t: number): ActionBody[
         const a = computeAnswer(s, q.question, t, ctx.sets);
         if (a !== undefined) out.push({ type: "answer", qid: q.id, answer: a });
       } catch {
-        // Places not loaded: leave it for the UI to report.
+        // Places not loaded: the UI waits for them, or gives the question back.
       }
     }
   }

@@ -12,7 +12,11 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
-export async function saveFile(key: string, value: { name: string; files: { name: string; data: Uint8Array }[] }): Promise<void> {
+type SavedFiles = { name: string; files: { name: string; data: Uint8Array }[] };
+export const saveFile = (key: string, value: SavedFiles) => saveValue(key, value);
+export const loadFile = (key: string) => loadValue<Partial<SavedFiles>>(key);
+
+export async function saveValue(key: string, value: unknown): Promise<void> {
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
@@ -26,7 +30,7 @@ export async function saveFile(key: string, value: { name: string; files: { name
   }
 }
 
-export async function loadFile(key: string): Promise<{ name: string; files?: { name: string; data: Uint8Array }[] } | undefined> {
+export async function loadValue<T>(key: string): Promise<T | undefined> {
   try {
     const db = await openDb();
     return await new Promise((resolve, reject) => {

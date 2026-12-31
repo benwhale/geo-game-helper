@@ -96,6 +96,14 @@ export const ICONS = {
   bolt: svg('<path d="M13.5 2.5 5 13.5h6l-1 8 8.5-11h-6z"/>'),
   curse: svg('<path d="M12 12a1.6 1.6 0 1 1 1.6-1.6A3.2 3.2 0 0 1 10.4 13.6 4.8 4.8 0 0 1 8.8 8.8 6.4 6.4 0 0 1 15.2 6.4a8 8 0 0 1 0 12.8 9.6 9.6 0 0 1-11.2-6.4"/>'),
   cards: svg('<rect x="3" y="6.5" width="11" height="15" rx="2"/><path d="M7.5 4.5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2h-2"/>'),
+  pause: svg('<path d="M8 5v14M16 5v14" stroke-width="3.5"/>'),
+  go: svg('<path d="M7 4.5v15l12-7.5z" fill="currentColor"/>'),
+  skip: svg('<path d="M4 5.5v13l8-6.5zM12.5 5.5v13l8-6.5z" fill="currentColor"/>'),
+  walk: svg('<circle cx="13" cy="4.2" r="1.7" fill="currentColor"/><path d="M12.5 8.5 10.5 14l3 2.5 1 5M10.5 14l-3 7M12.5 8.5 8.5 10l-1 3M12.5 8.5l2.5 3 3 .8"/>'),
+  target: svg('<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.2"/><circle cx="12" cy="12" r="1" fill="currentColor"/>'),
+  down: svg('<path d="m6 9 6 6 6-6"/>'),
+  up: svg('<path d="m6 15 6-6 6 6"/>'),
+  people: svg('<circle cx="8.5" cy="8" r="3.2"/><path d="M2.5 19.5c0-4 2.7-6 6-6s6 2 6 6"/><circle cx="16.5" cy="8.8" r="2.6"/><path d="M16.8 13.6c2.8.2 4.7 2.1 4.7 5.4"/>'),
   flag: svg('<path d="M5 21V4M5 4h11l-2 4 2 4H5"/>'),
 };
 
@@ -123,4 +131,19 @@ export function difficultyColor(t: number): string {
   const f = x - i;
   const c = stops[i].map((v, k) => Math.round(v + (stops[i + 1][k] - v) * f));
   return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+
+/** Tube and other London line colours, which the timetables leave out. */
+const LINES: Record<string, string> = {
+  bakerloo: "#b26300", central: "#dc241f", circle: "#ffd329", district: "#007d32", "hammersmith & city": "#f4a9be",
+  jubilee: "#7b868c", metropolitan: "#9b0058", northern: "#000000", piccadilly: "#0019a8", victoria: "#0098d8",
+  "waterloo & city": "#93ceba", dlr: "#00afad", "elizabeth line": "#6950a1", "london overground": "#e86a10", tramlink: "#5fb526",
+};
+
+/** Background and readable text colour for a line, from its name or the timetable's own colour. */
+export function lineColor(label: string, own?: string): { bg: string; fg: string } {
+  const key = label.toLowerCase().trim();
+  const bg = LINES[key] ?? LINES[key.replace(/ line$/, "")] ?? (own && /^#[0-9a-f]{6}$/i.test(own) && !/^#(fff|000)/i.test(own) ? own : COLORS.seeker);
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(bg.slice(i, i + 2), 16));
+  return { bg, fg: (r * 299 + g * 587 + b * 114) / 1000 > 150 ? COLORS.ink : "#ffffff" };
 }

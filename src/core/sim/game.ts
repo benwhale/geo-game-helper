@@ -81,7 +81,7 @@ export interface PhotoAnswer {
   credit?: { title: string; url: string; author?: string; license?: string };
 }
 
-export type SimQuestionStatus = "travelling" | "pending" | "answered" | "vetoed" | "randomized";
+export type SimQuestionStatus = "travelling" | "pending" | "answered" | "vetoed" | "randomized" | "void";
 
 export interface SimQuestion extends AskedQuestion {
   askedAt: number;
@@ -105,7 +105,16 @@ export interface SimQuestion extends AskedQuestion {
 }
 
 export type ActionBody =
-  | { type: "clock"; speed: number; paused: boolean; anchorReal: number }
+  | {
+      type: "clock";
+      speed: number;
+      paused: boolean;
+      anchorReal: number;
+      /** Run no further than this game time. */
+      until?: number;
+      /** A player pressed pause, as against the app stopping the clock for a pop-up. */
+      held?: boolean;
+    }
   | { type: "travel"; who: Role; trip: Trip }
   | { type: "place"; who: Role; pos: LatLon }
   | { type: "lockZone"; zone: SimZone }
@@ -115,6 +124,8 @@ export type ActionBody =
   | { type: "veto"; qid: string; card: number }
   /** No card when the Curse of the Chasm forces it. */
   | { type: "randomize"; qid: string; card?: number; replacement: AskedQuestion }
+  /** The app couldn't answer for the computer (no photo or weather reading): the question is given back. */
+  | { type: "void"; qid: string }
   | { type: "keep"; cards: number[] }
   | { type: "discard"; cards: number[] }
   | {
@@ -174,7 +185,7 @@ export interface LogEntry {
 
 export interface SimState {
   config: SimConfig;
-  clock: { anchorGame: number; anchorReal: number; speed: number; paused: boolean };
+  clock: { anchorGame: number; anchorReal: number; speed: number; paused: boolean; until?: number; held?: boolean };
   hider: Traveller & {
     zone: SimZone | null;
     hand: number[];
@@ -214,6 +225,8 @@ export interface SimState {
   /** The next question asked at or after this time earns the hider nothing (Impressionable Consumer, Gilded Inquiry): one each. */
   freeQuestions: { from: number; curse: string }[];
   endgameAt?: number;
+  /** Where the seekers were then. */
+  endgameFrom?: LatLon;
   /** When the round ended: the hider was found, or the seekers gave up. */
   foundAt?: number;
   /** The seekers gave up instead of finding the hider. */
@@ -347,7 +360,8 @@ export function initialState(config: SimConfig, realNow = 0): SimState {
 /** Game time now, from the clock anchor and the real time in ms. */
 export function gameNow(s: SimState, realNow: number): number {
   const c = s.clock;
-  return c.paused ? c.anchorGame : c.anchorGame + ((realNow - c.anchorReal) / 1000) * c.speed;
+  if (c.paused) return c.anchorGame;
+  return Math.min(c.until ?? Infinity, c.anchorGame + ((realNow - c.anchorReal) / 1000) * c.speed);
 }
 
 export function positionOf(s: SimState, who: Role, t: number): { pos: LatLon; riding: boolean; route?: number; line?: string } {
@@ -419,7 +433,7 @@ export function curseBlocksQuestion(s: SimState, t: number, q: { template: strin
     if (c.key === PLAGUED) {
       const miles = sized(curseOf(c).values![1], s.config.size);
       const pos = positionOf(s, "seeker", t).pos;
-      if (s.questions.some((x) => x.askedAt >= c.castAt && x.askedFrom && haversine(x.askedFrom, pos) < miles * MILE_M))
+      if (s.questions.some((x) => x.status !== "void" && x.askedAt >= c.castAt && x.askedFrom && haversine(x.askedFrom, pos) < miles * MILE_M))
         return `Curse of the Plagued Word: no questions within ${miles} miles of one asked since it was cast.`;
     }
   }
@@ -893,7 +907,7 @@ function emptyMindFirst(s: SimState) {
 
 /** Whether a question is one of the three asked after this Trickster (swapped questions count with the original). */
 export function tricksterCovers(s: SimState, c: CastCurse, q: SimQuestion): boolean {
-  const after = s.questions.slice(c.since ?? 0).filter((x) => x.insteadOf === undefined).slice(0, 3);
+  const after = s.questions.slice(c.since ?? 0).filter((x) => x.insteadOf === undefined && x.status !== "void").slice(0, 3);
   return after.some((x) => x.id === (q.insteadOf ?? q.id));
 }
 
@@ -903,7 +917,7 @@ function applyAction(s: SimState, a: Action): void {
   const log = (text: string, visible: LogEntry["visible"] = "all") => s.log.push({ at: t, text, visible });
   switch (a.type) {
     case "clock":
-      s.clock = { anchorGame: t, anchorReal: a.anchorReal, speed: a.speed, paused: a.paused };
+      s.clock = { anchorGame: t, anchorReal: a.anchorReal, speed: a.speed, paused: a.paused, until: a.until, held: a.held };
       return;
     case "travel":
     case "place": {
@@ -1032,6 +1046,17 @@ function applyAction(s: SimState, a: Action): void {
         const cards = draw(s, rule.draw);
         if (cards.length) s.hider.pendingDraws.push({ cards, keep: keepAll ? cards.length : Math.min(rule.keep, cards.length) });
       }
+      return;
+    }
+    case "void": {
+      const q = s.questions.find((x) => x.id === a.qid);
+      must(s.config.hider === "computer", "Only the computer hider can give a question back");
+      must(q && q.status === "pending", "No such question waiting for an answer");
+      q!.status = "void";
+      q!.answeredAt = t;
+      s.asked.splice(s.asked.lastIndexOf(q!.template), 1);
+      // Curses that last a number of questions still count it down: they acted when it was asked.
+      log(`No answer could be found for ${q!.label}. It doesn't count: ask it again or pick another.`);
       return;
     }
     case "veto":
@@ -1251,6 +1276,7 @@ function applyAction(s: SimState, a: Action): void {
       if (s.endgameAt !== undefined) return;
       must(ph === "seeking", "Not in the seeking phase");
       s.endgameAt = t;
+      s.endgameFrom = positionOf(s, "seeker", t).pos;
       log("Seekers are in the hiding zone and off transit: endgame! The hider must stay put.");
       return;
     case "giveUp":
@@ -1281,6 +1307,17 @@ function applyAction(s: SimState, a: Action): void {
 
 export function compareActions(a: Action, b: Action): number {
   return a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/**
+ * When a new action should be stamped: at t, but always just after every
+ * action so far. With the clock stopped several happen at the same moment,
+ * and equal times would be ordered by id, which can put a later action
+ * first (after a reload, or from another tab) and make the rules reject it.
+ */
+export function stampAfter(actions: Action[], t: number): number {
+  const last = actions.reduce((m, a) => Math.max(m, a.at), -Infinity);
+  return t > last ? t : last + 0.001;
 }
 
 /**
