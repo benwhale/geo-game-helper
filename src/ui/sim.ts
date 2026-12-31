@@ -139,6 +139,13 @@ export function createSim(host: SimHost) {
   let starting = false;
   /** Game time of the last tick, to check everything passed since. */
   let lastT: number | null = null;
+  /**
+   * When a window last ran the game, and the game time then. Against the
+   * computer time only passes while someone is playing, so a clock left
+   * running by a closed, hidden or reloaded page stops there.
+   */
+  let alive = loadJson<{ id: string; real: number; t: number }>("sim-alive");
+  const AWAY_MS = 2000;
   /** Failed lookups for the computer's answer to this question. */
   let photoTries = { qid: "", n: 0 };
   let importText = "";
@@ -169,9 +176,12 @@ export function createSim(host: SimHost) {
   // lowest client id among tabs heard from in the last few seconds.
   const peers = new Map<string, number>();
   setInterval(() => {
-    if (game) send({ type: "heartbeat", gameId: game.config.id, clientId });
+    // A window showing the planner, or out of sight, isn't running the game.
+    if (game && running()) send({ type: "heartbeat", gameId: game.config.id, clientId });
   }, 1500);
+  const running = () => app().tab === "play" && !(solo() && document.hidden);
   function isAutomationHost(): boolean {
+    if (!running()) return false;
     const cutoff = Date.now() - 5000;
     for (const [id, seen] of peers) {
       if (seen < cutoff) peers.delete(id);
@@ -254,7 +264,18 @@ export function createSim(host: SimHost) {
     noteMoments();
   }
 
-  const now = () => (s ? gameNow(s, Date.now()) : 0);
+  /** Game time where the players left off, if nobody has been running the game; null while someone is. */
+  function leftOffAt(): number | null {
+    if (!s || !game || !solo() || s.clock.paused || Date.now() - s.clock.anchorReal < AWAY_MS) return null;
+    const fresh = () => alive?.id === game!.config.id && Date.now() - alive.real < AWAY_MS;
+    if (fresh()) return null;
+    // Another window may have been running it.
+    alive = loadJson<{ id: string; real: number; t: number }>("sim-alive");
+    if (fresh()) return null;
+    const t = alive?.id === game.config.id ? alive.t : s.clock.anchorGame;
+    return Math.min(gameNow(s, Date.now()), Math.max(t, s.clock.anchorGame));
+  }
+  const now = () => (s ? leftOffAt() ?? gameNow(s, Date.now()) : 0);
 
   function dispatch(body: ActionBody, by: Action["by"]): string | null {
     if (!game || !s) return "No game running";
@@ -280,7 +301,7 @@ export function createSim(host: SimHost) {
   }
 
   /** Set the clock going, stopped or to an exact time (never before something that has happened). */
-  const setClock = (patch: { speed?: number; paused?: boolean; at?: number }) => {
+  const setClock = (patch: { speed?: number; paused?: boolean; at?: number; until?: number; held?: boolean }) => {
     if (!s || !game) return;
     const c = s.clock;
     const at = stampAfter(game.actions, patch.at ?? now());
@@ -289,6 +310,8 @@ export function createSim(host: SimHost) {
       speed: patch.speed ?? c.speed,
       paused: patch.paused ?? c.paused,
       anchorReal: Date.now(),
+      until: patch.until,
+      held: patch.held,
       at,
       by: "system",
       id: `${String(Math.floor(at)).padStart(6, "0")}-${clientId}-${String(counter++).padStart(5, "0")}`,
@@ -349,9 +372,15 @@ export function createSim(host: SimHost) {
 
   /** Runs every half second: the clock, the computer hider and automatic rule triggers. */
   function tick() {
-    if (!s || !game || app().tab !== "play") return;
+    if (!s || !game || !running()) return;
+    const left = leftOffAt();
+    if (left !== null) {
+      lastT = left;
+      setClock({ at: left, speed: 1, paused: false });
+    }
     pace();
     const t = now();
+    if (solo()) saveJson("sim-alive", (alive = { id: game.config.id, real: Date.now(), t }));
     const from = lastT ?? t;
     lastT = t;
     const clock = document.getElementById("sim-clock");
@@ -375,7 +404,7 @@ export function createSim(host: SimHost) {
         } else if (q.category === "photo") {
           busy = true;
           answerPhotoForComputer(q).finally(() => (busy = false));
-        }
+        } else if (!app().placesLoading && placesMissing(q)) giveBack(q);
       }
     }
     // A hider still between zones when the Move time runs out settles at the nearest station.
@@ -390,7 +419,12 @@ export function createSim(host: SimHost) {
     }
     const ph = phase(s, t);
     const seeker = positionOf(s, "seeker", t);
-    if (ph === "seeking" && s.hider.zone && !seeker.riding && haversine(seeker.pos, s.hider.zone) <= zoneRadiusM(s))
+    const walked = s.seeker.trip && from < s.seeker.trip.arrive ? s.seeker.trip : null;
+    if (
+      ph === "seeking" &&
+      s.hider.zone &&
+      ((!seeker.riding && haversine(seeker.pos, s.hider.zone) <= zoneRadiusM(s)) || (walked && passesWithin(walked, s.hider.zone, from, t, zoneRadiusM(s))))
+    )
       dispatch({ type: "endgame" }, "system");
     if (ph === "endgame" || ph === "seeking") {
       const hider = positionOf(s, "hider", t).pos;
@@ -417,8 +451,18 @@ export function createSim(host: SimHost) {
   // Ten times a second while the clock runs fast, so nothing overshoots.
   let beat = 0;
   setInterval(() => {
-    if (fast || beat++ % 5 === 0) tick();
+    if (s?.clock.until !== undefined || beat++ % 5 === 0) tick();
   }, 100);
+
+  /** The computer can't answer because the places it asks about never loaded. */
+  function placesMissing(q: SimQuestion): boolean {
+    try {
+      if (q.question) computeAnswer(s!, q.question, now(), app().sets);
+      return false;
+    } catch {
+      return true;
+    }
+  }
 
   /** The computer's answer couldn't be looked up: try three times, then give the question back. */
   function giveBack(q: SimQuestion, now = false) {
@@ -764,13 +808,13 @@ export function createSim(host: SimHost) {
     return out.sort((a, b) => a.at - b.at).map((x) => x.m);
   }
 
-  /** Queue what just happened for the seekers; the hider's news is on their own screen. */
+  /** Queue what just happened for the seekers. On the hider's side it waits until they swap. */
   function noteMoments() {
     for (const m of currentMoments()) {
       const key = momentKey(m);
       if (shown.has(key)) continue;
       shown.add(key);
-      if (view === "seeker" && s!.foundAt === undefined) moments.push(m);
+      if (s!.foundAt === undefined) moments.push(m);
     }
     if (s?.foundAt !== undefined) moments = [];
   }
@@ -786,9 +830,6 @@ export function createSim(host: SimHost) {
     openAnswer = null;
     openCurse = null;
     goTo = null;
-    endgameFrom = null;
-    userPaused = false;
-    fast = null;
     lastT = null;
     askCategory = "";
     askTemplate = "";
@@ -917,7 +958,7 @@ export function createSim(host: SimHost) {
       case "thermometer":
         return `The hider is nearer to where you ${yes ? "finished" : "started"}.`;
       case "measuring":
-        return `The hider is ${yes ? "closer to" : "further from"} a ${thing} than you were.`;
+        return `The hider is ${yes ? "closer to" : "further from"} ${/^[aeiou]/.test(thing) ? "an" : "a"} ${thing} than you were.`;
       case "matching":
         return q.template.endsWith(":name-length") ? `The hider's station name is ${yes ? "the same" : "a different"} length.` : `The hider's nearest ${thing} is ${yes ? "the same as" : "different from"} yours.`;
       case "transit-line":
@@ -1206,10 +1247,6 @@ export function createSim(host: SimHost) {
   // -------------------------------------------------------------- the clock
 
   const solo = () => game?.config.hider === "computer";
-  /** The player pressed pause (as against a pop-up holding the clock). */
-  let userPaused = false;
-  /** Against the computer: running fast to this moment. */
-  let fast: { until: number } | null = null;
 
   /**
    * Against the computer the clock looks after itself: it stops while a
@@ -1218,37 +1255,33 @@ export function createSim(host: SimHost) {
    */
   function pace() {
     if (!solo() || !s || s.foundAt !== undefined || !isAutomationHost()) return;
-    if (popup() || userPaused || phase(s, now()) === "hiding") {
-      fast = null;
+    if (s.clock.held) return;
+    if (popup() || phase(s, now()) === "hiding") {
       if (!s.clock.paused) setClock({ paused: true });
       return;
     }
     const t = now();
-    if (fast && t >= fast.until) {
-      const at = fast.until;
-      fast = null;
-      return setClock({ speed: 1, paused: false, at });
-    }
+    const running = s.clock.paused ? undefined : s.clock.until;
+    if (running !== undefined && t >= running) return setClock({ speed: 1, paused: false, at: running });
     const until = waitingUntil(s, t, BOT_ANSWER_DELAY_S);
     if (until === null) {
       if (s.clock.paused || s.clock.speed !== 1) setClock({ speed: 1, paused: false });
       return;
     }
-    if (fast?.until === until && !s.clock.paused) return;
+    if (running === until) return;
     // Two seconds for an answer, up to eight for a long journey.
     const seconds = Math.min(8, Math.max(2, (until - t) / 300));
-    fast = { until };
-    setClock({ speed: Math.max(1, (until - t) / seconds), paused: false });
+    setClock({ speed: Math.max(1, (until - t) / seconds), paused: false, until });
   }
 
   /** Jump to the next thing that happens, or five minutes on. */
   function skip() {
-    if (!s) return;
+    // The computer hider sets off on the first tick: never jump before it has.
+    tick();
+    if (!s || s.foundAt !== undefined) return;
     const t = now();
     const to = nextEvent(s, t, BOT_ANSWER_DELAY_S, view === "hider") ?? t + 300;
-    fast = null;
-    userPaused = false;
-    setClock({ at: to, paused: false });
+    setClock({ at: to, paused: false, speed: solo() ? 1 : undefined });
     tick();
   }
 
@@ -1279,7 +1312,6 @@ export function createSim(host: SimHost) {
     goTo = null;
     askCategory = "";
     askTemplate = "";
-    moments = [];
     focus = null;
   }
 
@@ -1293,7 +1325,7 @@ export function createSim(host: SimHost) {
     const ph = phase(s!, now());
     const over = ph === "found";
     const n = s!.hider.hand.length;
-    const paused = solo() ? userPaused : c.paused;
+    const paused = solo() ? !!c.held : c.paused;
     return el(
       "div",
       { class: "hud" },
@@ -1308,11 +1340,8 @@ export function createSim(host: SimHost) {
               {
                 "aria-label": paused ? "Start the clock" : "Pause the clock",
                 onclick: () => {
-                  if (solo()) {
-                    userPaused = !userPaused;
-                    pace();
-                    host.render();
-                  } else setClock({ paused: !c.paused });
+                  if (solo()) setClock({ paused: true, held: !s!.clock.held });
+                  else setClock({ paused: !c.paused });
                 },
               },
               icon(paused ? ICONS.go : ICONS.pause),
@@ -1338,7 +1367,7 @@ export function createSim(host: SimHost) {
               ),
             )
           : null,
-        view === "seeker" && grid && !over
+        view === "seeker" && grid && !over && ph !== "endgame"
           ? el("button", { class: "hudchip", title: "Show every place left", onclick: () => fitPossible() }, icon(ICONS.pin), el("strong", {}, String(zonesLeft())), el("span", {}, "places left"))
           : null,
         view === "seeker" && n && !over
@@ -1478,6 +1507,13 @@ export function createSim(host: SimHost) {
   const big = (label: string, onclick: () => void, o: { svg?: string; plain?: boolean; disabled?: boolean } = {}) =>
     el("button", { class: `big${o.plain ? "" : " accent"}`, onclick, disabled: o.disabled }, o.svg ? icon(o.svg) : null, label);
 
+  function stopHere(who: Role) {
+    const pos = positionOf(s!, who, now()).pos;
+    markHere(who, pos);
+    // Stopping is a look around, as arriving is.
+    if (solo() && who === "seeker" && phase(s!, now()) === "endgame") dispatch({ type: "search", pos }, "seeker");
+  }
+
   const travelCoach = (who: Role, t: number): Coach | null => {
     const tr = who === "hider" ? s!.hider : s!.seeker;
     if (!tr.trip || t >= tr.trip.arrive) return null;
@@ -1486,7 +1522,7 @@ export function createSim(host: SimHost) {
       title: p.riding ? `On the ${p.line}` : "On your way",
       sub: `Arriving ${formatTime(tr.trip.arrive)}`,
       extra: journey(tr.trip, t),
-      actions: [big("Skip there", skip, { svg: ICONS.skip }), p.riding ? null : big("Stop here", () => markHere(who, positionOf(s!, who, now()).pos), { plain: true })],
+      actions: [big("Skip there", skip, { svg: ICONS.skip }), p.riding ? null : big("Stop here", () => stopHere(who), { plain: true })],
     };
   };
 
@@ -2358,15 +2394,11 @@ export function createSim(host: SimHost) {
    */
   function endgameSpot(): (LatLon & { k: number }) | null {
     if (!s || s.endgameAt === undefined) return null;
-    const first = s.searches.find((x) => x.at >= s!.endgameAt!);
-    const at = endgameFrom ?? first?.pos ?? positionOf(s, "seeker", now()).pos;
-    endgameFrom ??= at;
+    const at = s.endgameFrom!;
     const alive = grid?.zoneAliveFraction();
     const near = zones().filter((z, i) => (!alive || alive[i] > 0) && haversine(z, at) <= zoneRadiusM(s!));
     return near.length === 1 ? { lat: near[0].lat, lon: near[0].lon, k: 1 } : { ...at, k: 2 };
   }
-  /** Where the seekers were when the endgame began. */
-  let endgameFrom: LatLon | null = null;
 
   function drawLayer() {
     layer.clearLayers();

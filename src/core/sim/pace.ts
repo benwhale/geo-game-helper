@@ -1,5 +1,5 @@
 import { haversine, type LatLon } from "../geo";
-import { activeCurses, hideEnd, openQuestion, phase, type SimState } from "./game";
+import { activeCurses, hideEnd, openQuestion, phase, positionOf, zoneRadiusM, type SimState } from "./game";
 import { tripPosition, type Trip } from "./travel";
 
 /**
@@ -8,10 +8,11 @@ import { tripPosition, type Trip } from "./travel";
  * search, since nobody is there to look around.
  */
 
-/** When the thing the seekers are waiting for happens: arriving, or the computer's answer. */
+/** When the thing the seekers are waiting for happens: arriving, walking into the hider, or the computer's answer. */
 export function waitingUntil(s: SimState, t: number, answerDelayS: number): number | null {
   const ends: number[] = [];
   if (s.seeker.trip && t < s.seeker.trip.arrive) ends.push(s.seeker.trip.arrive);
+  ends.push(meeting(s, t) ?? -Infinity);
   const q = openQuestion(s);
   if (q?.status === "pending" && s.config.hider === "computer") ends.push(pendingSince(q) + answerDelayS);
   const ahead = ends.filter((x) => x > t);
@@ -37,11 +38,11 @@ export function nextEvent(s: SimState, t: number, answerDelayS: number, forHider
 }
 
 /** The first point on foot between two times that comes within `m` metres of `target`, checked every few metres. */
-export function passesWithin(trip: Trip, target: LatLon, from: number, to: number, m: number): LatLon | null {
+export function passesWithin(trip: Trip, target: LatLon, from: number, to: number, m: number): (LatLon & { t: number }) | null {
   const end = Math.min(to, trip.arrive);
   for (let t = Math.max(from, trip.depart); ; t = Math.min(end, t + 5)) {
     const { pos, leg } = tripPosition(trip, t);
-    if (leg?.mode !== "ride" && haversine(pos, target) <= m) return pos;
+    if (leg?.mode !== "ride" && haversine(pos, target) <= m) return { ...pos, t };
     if (t >= end) return null;
   }
 }
@@ -64,3 +65,25 @@ export function nextWeekday(from: string): string {
     d.setUTCDate(d.getUTCDate() + 1);
   }
 }
+
+/**
+ * When the seekers' journey next brings them, on foot, into the hider's zone
+ * or (once there) to the hider. Fast running and skipping stop there, so
+ * they never step over the endgame.
+ */
+export function meeting(s: SimState, t: number): number | null {
+  const trip = s.seeker.trip;
+  const ph = phase(s, t);
+  if (!trip || t >= trip.arrive || (ph !== "seeking" && ph !== "endgame")) return null;
+  const known = meetings.get(s);
+  if (known && known.ph === ph && known.from <= t && (known.at === null || known.at > t)) return known.at;
+  const zone = ph === "seeking" ? s.hider.zone : undefined;
+  const hit = zone
+    ? passesWithin(trip, zone, t, trip.arrive, zoneRadiusM(s))
+    : passesWithin(trip, positionOf(s, "hider", t).pos, t, trip.arrive, s.config.foundRadiusM);
+  const at = hit && hit.t > t ? hit.t : null;
+  meetings.set(s, { ph, from: t, at });
+  return at;
+}
+/** Worked out once per state: a long journey has thousands of steps. */
+const meetings = new WeakMap<SimState, { ph: string; from: number; at: number | null }>();

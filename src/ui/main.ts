@@ -86,6 +86,8 @@ export interface AppState {
   placesArea: string;
   tt: Timetable | null;
   sets: Map<string, FeatureSet>;
+  /** Places are being fetched. */
+  placesLoading: boolean;
   result: ReachResult | null;
   zones: Zone[];
   grid: CandidateGrid | null;
@@ -113,6 +115,7 @@ const state: AppState = {
   placesArea: "",
   tt: null,
   sets: new Map(),
+  placesLoading: false,
   result: null,
   zones: [],
   grid: null,
@@ -737,6 +740,7 @@ async function loadPlaces(useSaved = false) {
   const area = JSON.stringify([state.feedArea?.bbox ?? bboxOf(pts), state.settings.size]);
   // Mid-game, only problems are worth a message over the map.
   const say = (msg: string, error = false) => (playing() || sim.isStarting() ? undefined : setStatus(msg, error));
+  state.placesLoading = true;
   try {
     const saved = useSaved ? await loadValue<SavedPlaces>("places") : undefined;
     const have = saved?.area === area && Date.now() - saved.at < PLACES_MAX_AGE_MS ? saved.sets : [];
@@ -767,6 +771,8 @@ async function loadPlaces(useSaved = false) {
     );
   } catch (e) {
     say(`Fetching places failed: ${(e as Error).message}`, true);
+  } finally {
+    state.placesLoading = false;
   }
   render();
 }
