@@ -862,7 +862,7 @@ export function createSim(host: SimHost) {
         el("div", { class: "spinner", "aria-hidden": "true" }),
         el("h2", { class: "head" }, "Setting up your game"),
         el("div", { class: "js-status muted" }, app().status),
-        el("div", { class: "muted" }, "The first game in a city each day can take a minute or two."),
+        el("div", { class: "muted" }, "The first game in a new area downloads its timetable, a few hundred MB, which can take a few minutes. After that it starts in seconds."),
       ]);
     if (!game || !s) return null;
     const t = now();
@@ -1313,6 +1313,8 @@ export function createSim(host: SimHost) {
     askCategory = "";
     askTemplate = "";
     focus = null;
+    // After a long spell as the hider, only the latest news; the rest is under Answers and Curses.
+    moments = moments.slice(-3);
   }
 
   const zonesLeft = () => {
@@ -2494,7 +2496,12 @@ export function createSim(host: SimHost) {
 
   rebuild();
   resetPlay(false);
-  return { startScreen, screen, draw, zonesChanged, mapTap, fitPossible, hasGame: () => !!game, isStarting: () => starting };
+  /** Places have arrived: answers about them can now narrow the map. */
+  function placesChanged() {
+    if (s) rebuild();
+  }
+
+  return { startScreen, screen, draw, zonesChanged, placesChanged, mapTap, fitPossible, hasGame: () => !!game, isStarting: () => starting };
 }
 
 /** Downscale a photo so game codes and saved games stay small. */

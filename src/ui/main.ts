@@ -511,12 +511,17 @@ async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
     for (const [k, region] of regions.entries()) {
       const name = state.sourceLabels[region] ?? region.replace(/_/g, " ");
       const from = region === "national_rail" ? "National Rail open data" : "the Bus Open Data Service";
-      setStatus(
-        `Getting the ${name} timetable (${k + 1} of ${regions.length}). The first time each day your server downloads it from ${from}, which can take a few minutes...`,
-      );
-      const res = await fetch(`api/timetables/${region}.zip?date=${date}&${boxQuery(bbox)}`);
-      if (!res.ok) throw new Error(`${name}: ${await res.text()}`);
-      files.push({ name: `${name} ${state.settings.date}`, data: new Uint8Array(await res.arrayBuffer()) });
+      const step = `${name} timetable (${k + 1} of ${regions.length})`;
+      setStatus(`Getting the ${step}...`);
+      const poll = setInterval(() => void showDownload(region, step, from), 1500);
+      try {
+        const res = await fetch(`api/timetables/${region}.zip?date=${date}&${boxQuery(bbox)}`);
+        if (!res.ok) throw new Error(`${name}: ${await res.text()}`);
+        files.push({ name: `${name} ${state.settings.date}`, data: new Uint8Array(await res.arrayBuffer()) });
+      } finally {
+        clearInterval(poll);
+        downloadStep = "";
+      }
     }
     // The server rounds the area outward; remember what it actually served.
     await loadFeeds(files, true, { bbox: snapBox(bbox), date, sources: regions });
@@ -525,6 +530,25 @@ async function fetchAreaTimetables(origin: LatLon): Promise<boolean> {
     setStatus(`Could not get timetables: ${(e as Error).message}`, true);
     return false;
   }
+}
+
+/** The timetable being waited for, so a late progress report can't show over what came after. */
+let downloadStep = "";
+
+/** Say how far the server's own download of a region has got. */
+async function showDownload(region: string, step: string, from: string) {
+  downloadStep = step;
+  const r = await fetch("api/timetables/progress").catch(() => null);
+  if (!r?.ok || !(r.headers.get("content-type") ?? "").includes("json")) return;
+  const { downloading } = (await r.json()) as { downloading: Record<string, { got: number; total: number }> };
+  if (downloadStep !== step) return;
+  const d = downloading[region];
+  const mb = (n: number) => Math.round(n / 1e6);
+  setStatus(
+    d
+      ? `Downloading the ${step} from ${from}: ${mb(d.got)}${d.total ? ` of ${mb(d.total)}` : ""} MB so far...`
+      : `Getting the ${step} ready...`,
+  );
 }
 
 /** A credit link that opens in a new tab, so a tap mid-game does not leave the app. */
@@ -733,18 +757,35 @@ interface SavedPlaces {
 }
 const PLACES_MAX_AGE_MS = 14 * 24 * 3600_000;
 
-async function loadPlaces(useSaved = false) {
+/** Waits before asking again for the categories that failed: the public servers are often busy. */
+const PLACES_RETRY_S = [20, 60, 180, 600];
+/** The latest load; an older one still waiting for a server stops there. */
+let placesRun = 0;
+
+async function loadPlaces(useSaved = false, retry = 0) {
   const pts: LatLon[] = state.zones.length ? state.zones : (state.feed?.stations ?? []);
   if (!pts.length) return setStatus("Calculate reachable zones first", true);
+  const run = ++placesRun;
   const large = state.settings.size === "large";
-  const area = JSON.stringify([state.feedArea?.bbox ?? bboxOf(pts), state.settings.size]);
-  // Mid-game, only problems are worth a message over the map.
-  const say = (msg: string, error = false) => (playing() || sim.isStarting() ? undefined : setStatus(msg, error));
+  const areaNow = () => JSON.stringify([state.feedArea?.bbox ?? bboxOf(pts), state.settings.size]);
+  const area = areaNow();
+  const stale = () => run !== placesRun || area !== areaNow();
+  // Mid-game, and when trying again, nobody is waiting for these messages.
+  const say = (msg: string, error = false) => (retry || playing() || sim.isStarting() ? undefined : setStatus(msg, error));
+  const all: FeatureSet[] = [];
+  const use = (sets: FeatureSet[]) => {
+    all.push(...sets);
+    for (const s of sets) state.sets.set(s.key, s);
+    applyQuestions();
+    sim.placesChanged();
+    render();
+  };
   state.placesLoading = true;
   try {
     const saved = useSaved ? await loadValue<SavedPlaces>("places") : undefined;
+    if (stale()) return;
     const have = saved?.area === area && Date.now() - saved.at < PLACES_MAX_AGE_MS ? saved.sets : [];
-    const old = have.map((x) => makeFeatureSet(x.key, x.label, x.features));
+    if (have.length) use(have.map((x) => makeFeatureSet(x.key, x.label, x.features)));
     const missing = POI_CATEGORIES.filter((c) => !have.some((x) => x.key === c.key));
     const { sets, failed } = await fetchPois(
       pts,
@@ -752,27 +793,34 @@ async function loadPlaces(useSaved = false) {
         padM: large ? 15 * MILE_M : 3 * MILE_M,
         sparsePadM: large ? 60 * MILE_M : 40 * MILE_M,
         onProgress: (done, total) => say(`Fetching places from OpenStreetMap (${done + 1} of ${total})...`),
+        // Kept as they come, so a reload doesn't ask for them again.
+        onSets: (got) => {
+          if (stale()) return;
+          use(got);
+          void saveValue("places", {
+            area,
+            at: have.length ? saved!.at : Date.now(),
+            sets: all.map(({ key, label, features }) => ({ key, label, features })),
+          } satisfies SavedPlaces);
+        },
+        cancelled: stale,
       },
       missing,
     );
-    // The area may have changed while the servers were thinking.
-    if (area !== JSON.stringify([state.feedArea?.bbox ?? bboxOf(pts), state.settings.size])) return;
-    const all = [...old, ...sets];
-    for (const s of all) state.sets.set(s.key, s);
-    if (sets.length)
-      void saveValue("places", { area, at: Date.now(), sets: all.map(({ key, label, features }) => ({ key, label, features })) } satisfies SavedPlaces);
+    if (stale()) return;
+    if (sets.length) scoreDifficulty(true);
     const n = all.reduce((a, s) => a + s.features.length, 0);
-    applyQuestions();
-    scoreDifficulty(true);
+    const wait = PLACES_RETRY_S[retry];
+    if (failed.length && wait !== undefined) setTimeout(() => !stale() && void loadPlaces(true, retry + 1), wait * 1000);
     say(
       `Loaded ${n} places.` +
-        (failed.length ? ` Could not fetch: ${failed.map((f) => f.key).join(", ")} (try again later).` : ""),
+        (failed.length ? ` Could not fetch: ${failed.map((f) => f.key).join(", ")} (${wait !== undefined ? "will try again shortly" : "try again later"}).` : ""),
       failed.length > 0,
     );
   } catch (e) {
     say(`Fetching places failed: ${(e as Error).message}`, true);
   } finally {
-    state.placesLoading = false;
+    if (run === placesRun) state.placesLoading = false;
   }
   render();
 }

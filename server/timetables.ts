@@ -12,6 +12,8 @@
  *   GET api/timetables                       -> { regions: [{ id, label }] }
  *   GET api/timetables/regions?lat=&lon=&km= -> { regions: [id] } for a start point,
  *                                               home region first
+ *   GET api/timetables/progress              -> { downloading: { id: { got, total } } } in bytes,
+ *                                               total 0 when the source doesn't say
  *   GET api/timetables/<region>.zip?date=YYYYMMDD&<box>
  *                                            -> GTFS zip for that day and area
  *
@@ -26,7 +28,7 @@ import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createInflateRaw } from "node:zlib";
 import type { Plugin } from "vite";
@@ -144,8 +146,10 @@ export const BODS_URL = (region: string) =>
 export interface TimetableOptions {
   /** Where downloads and trimmed days are kept. */
   cacheDir: string;
-  /** Re-download a region after this many hours (BODS updates daily). */
+  /** Fetch a newer copy of a region after this many hours (BODS updates daily). */
   maxAgeHours?: number;
+  /** A copy up to this many days old is used at once while the newer one downloads (default 7). */
+  staleDays?: number;
   /** Disk budget for cut-down days, in MB (default 2000). */
   daysBudgetMB?: number;
   /** National Rail GTFS to download (default RAIL_GTFS_URL). */
@@ -182,10 +186,29 @@ export const zlibStreamer: EntryStreamer = async (zip, entry: ZipEntry, onChunk)
   await done;
 };
 
-async function downloadTo(url: string, dest: string): Promise<void> {
+async function downloadTo(url: string, dest: string, progress: { got: number; total: number }): Promise<void> {
   const res = await fetch(url);
   if (!res.ok || !res.body) throw new Error(`${new URL(url).host} returned ${res.status}`);
-  await pipeline(Readable.fromWeb(res.body as never), createWriteStream(dest));
+  progress.total = Number(res.headers.get("content-length")) || 0;
+  const count = new Transform({
+    transform(chunk: Buffer, _enc, done) {
+      progress.got += chunk.length;
+      done(null, chunk);
+    },
+  });
+  await pipeline(Readable.fromWeb(res.body as never), count, createWriteStream(dest));
+}
+
+/** A maintenance page served with status 200, or half a file, must not replace a good copy. */
+async function checkZip(path: string): Promise<void> {
+  const data = viewOf(await readFile(path));
+  try {
+    if (listZip(data).some((e) => e.name.toLowerCase().endsWith("stop_times.txt"))) return;
+  } catch {
+    // Not a zip, or its end is missing.
+  }
+  const zip = data[0] === 0x50 && data[1] === 0x4b;
+  throw new Error(zip ? `the download was cut short at ${Math.round(data.length / 1e6)} MB` : "the download is not a GTFS zip");
 }
 
 const ymd = /^\d{8}$/;
@@ -195,32 +218,54 @@ const viewOf = (b: Buffer) => new Uint8Array(b.buffer, b.byteOffset, b.byteLengt
 
 export class TimetableService {
   private readonly inFlight = new Map<string, Promise<string>>();
+  private readonly downloading = new Map<string, { got: number; total: number }>();
   constructor(private readonly opts: TimetableOptions) {}
 
   private log(msg: string) {
     (this.opts.log ?? console.log)(`[timetables] ${msg}`);
   }
 
-  /** Path of a fresh copy of the region's full zip, downloading if needed. */
-  private region(region: string): Promise<string> {
+  /**
+   * Path of the region's full zip. A copy a few days old is good enough to
+   * play with, so nobody waits for the newer one: it downloads meanwhile,
+   * for the next game.
+   */
+  private async region(region: string): Promise<string> {
     const path = join(this.opts.cacheDir, "regions", `${region}.zip`);
+    const st = await stat(path).catch(() => null);
+    const fresh = this.freshRegion(region, path);
+    if (!st || Date.now() - st.mtimeMs > (this.opts.staleDays ?? 7) * 86400_000) return fresh;
+    fresh.catch(() => {});
+    return path;
+  }
+
+  /** Path of an up-to-date copy of the region's full zip, downloading if needed. */
+  private freshRegion(region: string, path: string): Promise<string> {
     return this.once(`region:${region}`, async () => {
       const maxAge = (this.opts.maxAgeHours ?? 24) * 3600_000;
       const st = await stat(path).catch(() => null);
       if (st && Date.now() - st.mtimeMs < maxAge) return path;
       await mkdir(join(this.opts.cacheDir, "regions"), { recursive: true });
-      const tmp = `${path}.part`;
+      // Named for this process: a second copy of the app may be downloading too.
+      const tmp = `${path}.${process.pid}.part`;
+      await this.dropOldParts(join(this.opts.cacheDir, "regions"));
       const url = region === RAIL.id ? (this.opts.railUrl ?? RAIL_GTFS_URL) : BODS_URL(region);
       this.log(`downloading ${region} from ${new URL(url).host}...`);
       const t = Date.now();
+      const progress = { got: 0, total: 0 };
+      this.downloading.set(region, progress);
       try {
-        await (this.opts.download ?? ((_, dest) => downloadTo(url, dest)))(region, tmp);
-        // A maintenance page served with status 200 must not replace a good copy.
-        try {
-          const entries = listZip(viewOf(await readFile(tmp)));
-          if (!entries.some((e) => e.name.toLowerCase().endsWith("stop_times.txt"))) throw new Error();
-        } catch {
-          throw new Error("the download is not a GTFS zip");
+        for (let tries = 1; ; tries++) {
+          progress.got = 0;
+          try {
+            await (this.opts.download ?? ((_, dest) => downloadTo(url, dest, progress)))(region, tmp);
+            await checkZip(tmp);
+            break;
+          } catch (e) {
+            // BODS sometimes cuts a download short or answers with an error page.
+            if (tries >= 3) throw e;
+            this.log(`${region}: ${(e as Error).message}, trying again...`);
+          }
         }
         await rename(tmp, path);
       } catch (e) {
@@ -231,6 +276,8 @@ export class TimetableService {
           return path;
         }
         throw e;
+      } finally {
+        this.downloading.delete(region);
       }
       this.log(`downloaded ${region} in ${((Date.now() - t) / 1000).toFixed(0)} s`);
       return path;
@@ -276,6 +323,14 @@ export class TimetableService {
     );
   }
 
+  /** Remove what a download left behind when the app was stopped in the middle of it. */
+  private async dropOldParts(dir: string) {
+    for (const f of await readdir(dir).catch(() => [] as string[])) {
+      const st = f.endsWith(".part") ? await stat(join(dir, f)).catch(() => null) : null;
+      if (st && Date.now() - st.mtimeMs > 3600_000) await unlink(join(dir, f)).catch(() => {});
+    }
+  }
+
   private queue: Promise<unknown> = Promise.resolve();
   /** Run jobs one after another. */
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -318,11 +373,11 @@ export class TimetableService {
     return p;
   }
 
-  /** Connect-style middleware for the two endpoints. */
+  /** Connect-style middleware for the endpoints. */
   middleware() {
     return async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
       const url = new URL(req.url ?? "/", "http://x");
-      const m = url.pathname.match(/\/api\/timetables(?:\/(regions|[a-z_]+\.zip))?\/?$/);
+      const m = url.pathname.match(/\/api\/timetables(?:\/(regions|progress|[a-z_]+\.zip))?\/?$/);
       if (!m || req.method !== "GET") return next();
       // Only the app itself (or curl) may start downloads: a page on another
       // site open on the same device could otherwise send these GETs.
@@ -338,6 +393,7 @@ export class TimetableService {
           res.end(JSON.stringify(v));
         };
         if (!m[1]) return json({ regions: SOURCES.map(({ id, label }) => ({ id, label })) });
+        if (m[1] === "progress") return json({ downloading: Object.fromEntries(this.downloading) });
         if (m[1] === "regions") {
           const q = url.searchParams;
           const lat = Number(q.get("lat")), lon = Number(q.get("lon")), km = Number(q.get("km") ?? 0);
