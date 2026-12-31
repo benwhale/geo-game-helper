@@ -2,12 +2,12 @@ import L from "leaflet";
 import { applyQuestion, CandidateGrid } from "../core/candidates";
 import { isNonBusStation } from "../core/features";
 import { formatDistance, PRESETS, type GameSize } from "../core/game";
-import { haversine, type LatLon } from "../core/geo";
+import { haversine, MILE_M, type LatLon } from "../core/geo";
 import { formatDuration, formatTime } from "../core/gtfs";
 import { describeQuestion, MissingFeaturesError, type Question } from "../core/questions";
 import type { WalkOptions } from "../core/router";
 import { fetchWeather, thinPoints, WEATHER_METRICS } from "../core/weather";
-import { botActions, botCardPlays, stationStops, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
+import { botActions, botCardPlays, chooseZone, stationStops, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
 import { CARD_BY_KEY, drawRule, expertDeck, POWERUPS, type Category } from "../core/sim/cards";
 import { costsCards, curseText, sized, spottyCategories } from "../core/sim/curses";
 import { DISCARD_ME, TIME_TRAP } from "../core/sim/expansion1";
@@ -56,7 +56,8 @@ import { CATEGORY_LABEL, questionMenu, randomReplacement, type MenuItem } from "
 import { decodeGame, encodeGame, isSavedGame, mergeActions, type SavedGame, type SyncMessage } from "../core/sim/share";
 import { imageAsDataUrl, promptPhoto } from "../core/sim/photos";
 import { photoTarget, rollPhoto } from "../core/photo";
-import { heat, HEAT_LABEL, nextEvent, nextWeekday, passesWithin, waitingUntil } from "../core/sim/pace";
+import { heat, HEAT_LABEL, hiderWaitsUntil, nextEvent, nextWeekday, passesWithin, waitingUntil, type Heat } from "../core/sim/pace";
+import { ComputerSeeker, type SeekerContext } from "../core/sim/seeker";
 import { planTrip, type Trip } from "../core/sim/travel";
 import type { CellLayer } from "./cellLayer";
 import { el, field, filePicker } from "./dom";
@@ -111,7 +112,8 @@ export function createSim(host: SimHost) {
   let s: SimState | null = null;
   let grid: CandidateGrid | null = null;
   let view: View = sessionStorage.getItem("geo-game-helper:sim-view") === "hider" ? "hider" : "seeker";
-  let newHider: SimConfig["hider"] = "computer";
+  /** Who plays whom in new games: hunt the computer, hide from it, or two people. */
+  let newMode: "seek" | "hide" | "two" = "seek";
   let askCategory: Category | "" = "";
   let askTemplate = "";
   const selected = new Set<number>();
@@ -146,6 +148,9 @@ export function createSim(host: SimHost) {
    */
   let alive = loadJson<{ id: string; real: number; t: number }>("sim-alive");
   const AWAY_MS = 2000;
+  /** The computer seekers, and when to let them try again after a refused move. */
+  let seekers = new ComputerSeeker();
+  let seekersRestUntil = 0;
   /** Failed lookups for the computer's answer to this question. */
   let photoTries = { qid: "", n: 0 };
   let importText = "";
@@ -221,7 +226,6 @@ export function createSim(host: SimHost) {
       origin: c.origin,
       zoneStations: c.zoneStations,
     });
-    if (c.hider === "computer") view = "seeker";
     app().tab = "play";
     if (app().feed) await host.calculate();
     rebuild();
@@ -249,8 +253,8 @@ export function createSim(host: SimHost) {
     if (grid) {
       grid.reset();
       for (const q of s.questions) {
-        // An answer that may be the Trickster's lie can't rule anything out.
-        if (q.status !== "answered" || !q.question || q.doubtful) continue;
+        // An answer that may be the Trickster's lie can't rule anything out, nor can one from before a Move.
+        if (q.status !== "answered" || !q.question || q.doubtful || q.askedAt < (s.hider.lastMove?.at ?? 0)) continue;
         try {
           const count = () => grid!.zoneAliveFraction().reduce((n, x) => n + (x > 0 ? 1 : 0), 0);
           const before = narrowed.has(q.id) ? 0 : count();
@@ -331,6 +335,8 @@ export function createSim(host: SimHost) {
     return { tt: st.tt, sets: st.sets, zones: zones(), difficulty: st.difficulty };
   }
 
+  const seekerContext = (c: BotContext): SeekerContext => ({ tt: c.tt, sets: c.sets, zones: c.zones, stationSet: host.stationSetKey() });
+
   /** Nearest station that can hold a zone, anywhere in the timetable. */
   function nearestStation(p: LatLon): SimZone | null {
     const feed = app().feed;
@@ -407,6 +413,21 @@ export function createSim(host: SimHost) {
         } else if (!app().placesLoading && placesMissing(q)) giveBack(q);
       }
     }
+    // The computer seekers.
+    if (hiding() && ctx && t >= seekersRestUntil)
+      for (const a of seekers.act(s, game.actions, seekerContext(ctx), t))
+        if (dispatch(a, "seeker")) {
+          // Never expected: wait a minute and think again.
+          seekersRestUntil = t + 60;
+          break;
+        } else if (a.type === "ask") {
+          tab = "main";
+          tucked = false;
+          host.render();
+        } else if (a.type === "travel" && phase(s, t) !== "endgame") {
+          // Keep both sides in view as they come and go.
+          host.fit([positionOf(s, "hider", t).pos, ...a.trip.legs.flatMap((l) => l.path)], 800);
+        }
     // A hider still between zones when the Move time runs out settles at the nearest station.
     if (s.hider.moving && !s.hider.zone && t >= s.hider.moving.until) {
       const z = nearestStation(positionOf(s, "hider", t).pos);
@@ -415,7 +436,11 @@ export function createSim(host: SimHost) {
     // Lock a human hider's zone when the hiding period ends.
     if (!s.hider.zone && !s.hider.moving && t >= hideEnd(game.config) && game.config.hider === "human") {
       const z = nearestStation(positionOf(s, "hider", hideEnd(game.config)).pos);
-      if (z) dispatch({ type: "lockZone", zone: z }, "system");
+      if (z && dispatch({ type: "lockZone", zone: z }, "system") === null && hiding()) {
+        goTo = null;
+        showHider();
+        host.render();
+      }
     }
     const ph = phase(s, t);
     const seeker = positionOf(s, "seeker", t);
@@ -442,7 +467,7 @@ export function createSim(host: SimHost) {
     for (const c of railDue(s, t)) if (dispatch({ type: "railStop", card: c.card }, "system")) break;
     // Re-render the panel when something visible changes on its own.
     const q = openQuestion(s);
-    const sig = [ph, seeker.line, positionOf(s, "hider", t).line, activeCurses(s, t).length, s.frozenUntil !== undefined && t < s.frozenUntil, q?.id, q?.status, q?.deadline !== undefined && t > q.deadline, s.seeker.trip && t >= s.seeker.trip.arrive, s.hider.trip && t >= s.hider.trip.arrive].join("|");
+    const sig = [ph, hiding() ? Math.round(haversine(seeker.pos, positionOf(s, "hider", t).pos) / (MILE_M / 4)) : "", seeker.line, positionOf(s, "hider", t).line, activeCurses(s, t).length, s.frozenUntil !== undefined && t < s.frozenUntil, q?.id, q?.status, q?.deadline !== undefined && t > q.deadline, s.seeker.trip && t >= s.seeker.trip.arrive, s.hider.trip && t >= s.hider.trip.arrive].join("|");
     if (sig !== lastSig) {
       lastSig = sig;
       host.render();
@@ -489,7 +514,7 @@ export function createSim(host: SimHost) {
       dispatch({ type: "answer", qid: q.id, answer: v > seekerValue ? "higher" : "lower", hiderValue: v, gamble: rollIt() }, "hider");
       return true;
     } catch (e) {
-      if (!solo()) host.setStatus(`Couldn't get the weather: ${(e as Error).message}`, true);
+      if (game?.config.hider === "human") host.setStatus(`Couldn't get the weather: ${(e as Error).message}`, true);
       return false;
     }
   }
@@ -576,14 +601,15 @@ export function createSim(host: SimHost) {
       zoneRadiusM: set.zoneRadiusM,
       origin: set.origin,
       zoneStations: set.zoneStations,
-      hider: newHider,
+      hider: newMode === "seek" ? "computer" : "human",
+      seeker: newMode === "hide" ? "computer" : undefined,
       foundRadiusM: 30,
       walk: host.walkOpts(),
       expansion1: newExpansion || undefined,
       deck: set.ruleset === "expert" && newExpertDeck ? expertDeck().map((c) => c.id) : undefined,
     };
     game = { config, actions: [] };
-    setView("seeker");
+    setView(newMode === "hide" ? "hider" : "seeker");
     grid = null;
     resetPlay(true);
     save();
@@ -672,9 +698,10 @@ export function createSim(host: SimHost) {
       el("h3", {}, "Who hides?"),
       el(
         "div",
-        { class: "choices two" },
-        tile({ on: newHider === "computer", title: "The computer", sub: "You hunt it down", svg: ICONS.seek, cls: "tall", onclick: () => ((newHider = "computer"), host.render()) }),
-        tile({ on: newHider === "human", title: "A person", sub: "Two players, two windows", svg: ICONS.people, cls: "tall", onclick: () => ((newHider = "human"), host.render()) }),
+        { class: "choices three" },
+        tile({ on: newMode === "hide", title: "You", sub: "The computer hunts you", svg: ICONS.hide, cls: "tall", onclick: () => ((newMode = "hide"), host.render()) }),
+        tile({ on: newMode === "seek", title: "Computer", sub: "You hunt it down", svg: ICONS.seek, cls: "tall", onclick: () => ((newMode = "seek"), host.render()) }),
+        tile({ on: newMode === "two", title: "A friend", sub: "Two players, two windows", svg: ICONS.people, cls: "tall", onclick: () => ((newMode = "two"), host.render()) }),
       ),
       el("h3", {}, "How big?"),
       el(
@@ -821,6 +848,10 @@ export function createSim(host: SimHost) {
 
   /** Start from a clean slate: nothing that already happened pops up. */
   function resetPlay(fresh: boolean) {
+    // Alone, there is only one side to play.
+    if (solo()) view = hiding() ? "hider" : "seeker";
+    seekers = new ComputerSeeker();
+    seekersRestUntil = 0;
     moments = [];
     narrowed.clear();
     shown = new Set(fresh ? [] : currentMoments().map(momentKey));
@@ -899,6 +930,17 @@ export function createSim(host: SimHost) {
       ]);
     }
     if (game.config.hider !== "human") return null;
+    if (hiding()) {
+      const m = moments.find((x) => x.k === "endgame");
+      moments = m ? [m] : [];
+      if (m)
+        return modalCard("endgame", "Endgame", [
+          el("div", { class: "hero-icon", style: `--cat:${COLORS.hider}` }, icon(ICONS.target)),
+          el("h2", { class: "head" }, "They're in your zone!"),
+          el("p", {}, `You can't move now. They're searching on foot, and get you when they come within ${game.config.foundRadiusM} m.`),
+          el("button", { class: "accent wide big", onclick: () => ((moments = []), showHider(400), host.render()) }, "Hold your breath"),
+        ]);
+    }
     const pickers = banPicker() ?? castPicker() ?? prophetPicker();
     if (pickers) return modalCard("picker", "Choose", [pickers], undefined, "wide");
     if (s.hider.pendingDraws.length && !drawLater) return drawPopup();
@@ -915,6 +957,17 @@ export function createSim(host: SimHost) {
       fn?.();
       host.render();
     };
+    if (hiding())
+      return modalCard("intro", "How to play", [
+        el("h2", { class: "head" }, "Hide from the computer"),
+        steps([
+          [ICONS.pin, "Run", `Tap the map to travel. You have ${mins} minutes to hide.`],
+          [ICONS.cards, "Answer", "Every answer helps them, but earns you cards."],
+          [ICONS.curse, "Survive", "Play curses to slow them down. Last as long as you can."],
+        ]),
+        el("p", { class: "muted" }, "The clock waits while you decide. It only runs while you travel and while they hunt."),
+        el("button", { class: "accent wide big", onclick: go() }, icon(ICONS.go), "Start running"),
+      ]);
     if (solo())
       return modalCard("intro", "How to play", [
         el("h2", { class: "head" }, "Find the hider"),
@@ -945,28 +998,31 @@ export function createSim(host: SimHost) {
 
   /** What an answer means, in a sentence. */
   function answerMeaning(q: SimQuestion): string {
-    if (q.status === "vetoed") return "You get no answer, and you can't ask it again.";
-    if (q.status === "randomized") return "They swapped it for another question, and will answer that instead.";
+    if (q.status === "vetoed") return view === "hider" ? "You gave no answer, and they can't ask it again." : "You get no answer, and you can't ask it again.";
+    if (q.status === "randomized") return view === "hider" ? "You swapped it for another question." : "They swapped it for another question, and will answer that instead.";
     if (q.status === "void") return "The app couldn't find an answer online, so it doesn't count. Ask it again or pick another.";
     const yes = isPositive(q.answer);
     const w = questionWords(q);
     const thing = w.big.toLowerCase();
     const qq = q.question;
+    // Said to whoever is reading: the hider's own answers come back to them too.
+    const me = view === "hider";
+    const [hider, is, has, they] = me ? ["You", "are", "Your", "the seekers"] : ["The hider", "is", "The hider's", "you"];
     switch (q.category) {
       case "radar":
-        return `The hider is ${yes ? "within" : "more than"} ${w.big} ${yes ? "of" : "from"} where you asked.`;
+        return `${hider} ${is} ${yes ? "within" : "more than"} ${w.big} ${yes ? "of" : "from"} where ${they} asked.`;
       case "thermometer":
-        return `The hider is nearer to where you ${yes ? "finished" : "started"}.`;
+        return `${hider} ${is} nearer to where ${they} ${yes ? "finished" : "started"}.`;
       case "measuring":
-        return `The hider is ${yes ? "closer to" : "further from"} ${/^[aeiou]/.test(thing) ? "an" : "a"} ${thing} than you were.`;
+        return `${hider} ${is} ${yes ? "closer to" : "further from"} ${/^[aeiou]/.test(thing) ? "an" : "a"} ${thing} than ${they} were.`;
       case "matching":
-        return q.template.endsWith(":name-length") ? `The hider's station name is ${yes ? "the same" : "a different"} length.` : `The hider's nearest ${thing} is ${yes ? "the same as" : "different from"} yours.`;
+        return q.template.endsWith(":name-length") ? `${has} station name is ${yes ? "the same" : "a different"} length.` : `${has} nearest ${thing} is ${yes ? "the same as" : "different from"} ${me ? "theirs" : "yours"}.`;
       case "transit-line":
-        return `${qq?.type === "transit-line" ? qq.routeName : "Your line"} ${yes ? "stops" : "doesn't stop"} at the hider's station.`;
+        return `${qq?.type === "transit-line" ? qq.routeName : me ? "Their line" : "Your line"} ${yes ? "stops" : "doesn't stop"} at ${me ? "your" : "the hider's"} station.`;
       case "weather":
-        return `The hider's reading is ${yes ? "higher" : "lower"} than yours${qq?.type === "weather" ? ` (${qq.seekerValue})` : ""}.`;
+        return `${has} reading is ${yes ? "higher" : "lower"} than ${me ? "theirs" : "yours"}${qq?.type === "weather" ? ` (${qq.seekerValue})` : ""}.`;
       case "tentacles":
-        return q.answer === null ? `The hider isn't in reach of your tentacles.` : `That's the ${thing} the hider is nearest to.`;
+        return q.answer === null ? `${hider} ${me ? "aren't" : "isn't"} in reach of ${me ? "their" : "your"} tentacles.` : `That's the ${thing} ${me ? "you are" : "the hider is"} nearest to.`;
       default:
         return "";
     }
@@ -1197,11 +1253,11 @@ export function createSim(host: SimHost) {
       "result",
       "Round over",
       [
-        el("h2", { class: "head" }, s!.gaveUp ? "The hider wins!" : view === "hider" ? "You've been found!" : "You found them!"),
+        el("h2", { class: "head" }, s!.gaveUp ? (hiding() ? "You win! They gave up." : "The hider wins!") : view === "hider" ? "You've been found!" : "You found them!"),
         s!.hider.zone ? el("p", {}, `${view === "hider" ? "You were" : "They were"} hiding at ${plainName(s!.hider.zone.name)}.`) : null,
         el("div", { class: "bigtime" }, formatDuration(hidden + bonus * 60)),
         el("p", { class: "muted" }, `Hidden for ${formatDuration(hidden)}, plus ${bonus} min of bonuses${parts.length ? ` (${parts.join(", ")})` : ""}. ${s!.questions.filter((q) => q.status !== "void").length} questions asked.`),
-        hand.length ? el("strong", {}, "The hider's hand") : null,
+        hand.length ? el("strong", {}, view === "hider" ? "Your hand" : "The hider's hand") : null,
         hand.length ? el("div", { class: "cards", "data-scroll": "result" }, hand.map((id) => cardFace(id, { size, rolled: rolledMin(s!, id) }))) : null,
         el(
           "div",
@@ -1215,7 +1271,7 @@ export function createSim(host: SimHost) {
     );
   }
 
-  const showHider = () => s?.hider.zone && host.fit([positionOf(s, "hider", now()).pos, positionOf(s, "seeker", now()).pos], 800);
+  const showHider = (padM = 800) => s?.hider.zone && host.fit([positionOf(s, "hider", now()).pos, positionOf(s, "seeker", now()).pos], padM);
 
   function photoView(pa: PhotoAnswer): HTMLElement {
     return el(
@@ -1246,7 +1302,10 @@ export function createSim(host: SimHost) {
 
   // -------------------------------------------------------------- the clock
 
-  const solo = () => game?.config.hider === "computer";
+  /** One person against the computer, on either side. */
+  const solo = () => game?.config.hider === "computer" || hiding();
+  /** The person hides and the computer seeks. */
+  const hiding = () => game?.config.seeker === "computer";
 
   /**
    * Against the computer the clock looks after itself: it stops while a
@@ -1256,14 +1315,22 @@ export function createSim(host: SimHost) {
   function pace() {
     if (!solo() || !s || s.foundAt !== undefined || !isAutomationHost()) return;
     if (s.clock.held) return;
-    if (popup() || phase(s, now()) === "hiding") {
+    if (popup() || (hiding() && goTo) || (!hiding() && phase(s, now()) === "hiding")) {
       if (!s.clock.paused) setClock({ paused: true });
       return;
     }
     const t = now();
     const running = s.clock.paused ? undefined : s.clock.until;
     if (running !== undefined && t >= running) return setClock({ speed: 1, paused: false, at: running });
-    const until = waitingUntil(s, t, BOT_ANSWER_DELAY_S);
+    const until = hiding() ? hiderWaitsUntil(s, t, seekers.nextAt(s, t)) : waitingUntil(s, t, BOT_ANSWER_DELAY_S);
+    if (hiding()) {
+      // Everything waits for the hider: where to go, what to answer, which cards to keep.
+      if (until === null) return void (s.clock.paused || setClock({ paused: true }));
+      // Already running to something no later than this.
+      if (running !== undefined && running <= until) return;
+      const seconds = Math.min(12, Math.max(1.5, (until - t) / 120));
+      return setClock({ speed: Math.max(1, (until - t) / seconds), paused: false, until });
+    }
     if (until === null) {
       if (s.clock.paused || s.clock.speed !== 1) setClock({ speed: 1, paused: false });
       return;
@@ -1280,7 +1347,13 @@ export function createSim(host: SimHost) {
     tick();
     if (!s || s.foundAt !== undefined) return;
     const t = now();
-    const to = nextEvent(s, t, BOT_ANSWER_DELAY_S, view === "hider") ?? t + 300;
+    let to = nextEvent(s, t, BOT_ANSWER_DELAY_S, view === "hider") ?? t + 300;
+    if (hiding()) {
+      const next = hiderWaitsUntil(s, t, seekers.nextAt(s, t));
+      // In the head start with nowhere left to go, this is the hider saying they're ready.
+      if (next !== null) to = next;
+      else if (phase(s, t) !== "hiding" && phase(s, t) !== "moving") return;
+    }
     setClock({ at: to, paused: false, speed: solo() ? 1 : undefined });
     tick();
   }
@@ -1358,7 +1431,7 @@ export function createSim(host: SimHost) {
       el(
         "div",
         { class: "hudchips" },
-        game!.config.hider === "human"
+        !solo()
           ? el(
               "div",
               { class: "segmented", role: "group", "aria-label": "Playing as" },
@@ -1369,6 +1442,9 @@ export function createSim(host: SimHost) {
           : null,
         view === "seeker" && grid && !over && ph !== "endgame"
           ? el("button", { class: "hudchip", title: "Show every place left", onclick: () => fitPossible() }, icon(ICONS.pin), el("strong", {}, String(zonesLeft())), el("span", {}, "places left"))
+          : null,
+        hiding() && s!.hider.zone && grid && !over && ph !== "endgame"
+          ? el("button", { class: "hudchip", title: "The green area is where they think you could be", onclick: () => fitPossible() }, icon(ICONS.seek), el("strong", {}, String(zonesLeft())), el("span", {}, "places on their list"))
           : null,
         view === "seeker" && n && !over
           ? el("div", { class: "hudchip", title: `The hider holds ${n} card${n === 1 ? "" : "s"}` }, el("div", { class: "cards fan", "aria-hidden": "true" }, s!.hider.hand.slice(0, 8).map(() => cardBack())), el("span", {}, `Hider holds ${n}`))
@@ -1530,7 +1606,7 @@ export function createSim(host: SimHost) {
   function seekerCoach(t: number): Coach {
     const ph = phase(s!, t);
     const q = openQuestion(s!);
-    if (ph === "found") return { title: "Round over", sub: s!.hider.zone ? `The hider was at ${plainName(s!.hider.zone.name)}.` : undefined, actions: [big("Play again", playAgain), big("See the result", () => ((resultSeen = false), host.render()), { plain: true })] };
+    if (ph === "found") return { title: "Round over", sub: s!.hider.zone ? `${view === "hider" ? "You were" : "The hider was"} at ${plainName(s!.hider.zone.name)}.` : undefined, actions: [big("Play again", playAgain), big("See the result", () => ((resultSeen = false), host.render()), { plain: true })] };
     if (ph === "hiding") return { title: "The hider is running", sub: `You can set off at ${formatTime(hideEnd(game!.config))}.`, actions: [big("Skip to the hunt", startHunt, { svg: ICONS.skip })] };
     if (ph === "moving") return { title: "The hider is moving", sub: "Stay where you are until they settle.", actions: [big("Skip ahead", skip, { svg: ICONS.skip })] };
     if (q?.status === "travelling" && q.question?.type === "thermometer") {
@@ -1565,7 +1641,7 @@ export function createSim(host: SimHost) {
     if (ph === "endgame") {
       const last = solo() ? s!.searches[s!.searches.length - 1] : undefined;
       const h = last ? heat(last.distM) : null;
-      return { title: h ? `${HEAT_LABEL[h]}!` : "They're close!", sub: h ? "Tap the map to look somewhere else." : "Tap the map inside the pink ring to look around.", extra: h ? el("div", { class: `heat ${h}` }, el("i"), el("i"), el("i"), el("i")) : null };
+      return { title: h ? `${HEAT_LABEL[h]}!` : "They're close!", sub: h ? "Tap the map to look somewhere else." : "Tap the map inside the pink ring to look around.", extra: h ? heatBar(h) : null };
     }
     return { title: askCategory ? `Pick a ${CATEGORY_LABEL[askCategory].toLowerCase()} question` : "Ask a question or tap the map to travel", sub: askCategory ? categoryStyle(askCategory).blurb : undefined };
   }
@@ -1578,7 +1654,18 @@ export function createSim(host: SimHost) {
     if (over > 0) return { title: `Too many cards: lose ${over}`, sub: "Tap a card to play it or throw it away." };
     const trip = travelCoach("hider", t);
     if (trip) return trip;
-    if (ph === "hiding") return { title: "Pick your hiding place", sub: `Tap the map to travel. Green is where you can reach by ${formatTime(hideEnd(game!.config))}.`, actions: [big("I'm hidden", skip, { svg: ICONS.skip, plain: true })] };
+    if (ph === "hiding") {
+      const left = mmss(hideEnd(game!.config) - t);
+      const away = haversine(positionOf(s!, "hider", t).pos, game!.config.origin) > zoneRadiusM(s!) * 2;
+      return {
+        title: hiding() && away ? "Hide here, or keep going?" : "Pick your hiding place",
+        sub: `${hiding() ? `${left} left. ` : ""}Tap the map to travel. Green is where you can reach by ${formatTime(hideEnd(game!.config))}.`,
+        actions: [
+          hiding() && !away ? big("Pick for me", surprise, { svg: ICONS.bolt }) : null,
+          !hiding() || away ? big(hiding() ? "Hide here" : "I'm hidden", skip, { svg: hiding() ? ICONS.hide : ICONS.skip, plain: !hiding() }) : null,
+        ],
+      };
+    }
     if (ph === "moving")
       return s!.hider.zone
         ? { title: `Settled at ${plainName(s!.hider.zone.name)}`, sub: `The hunt restarts at ${formatTime(s!.hider.moving!.until)}.`, actions: [big("Skip ahead", skip, { svg: ICONS.skip, plain: true })] }
@@ -1592,10 +1679,52 @@ export function createSim(host: SimHost) {
               }),
             ],
           };
-    if (ph === "endgame") return { title: "They're in your zone. Stay still!", sub: "Play your cards while you can." };
+    if (ph === "endgame") {
+      const last = hiding() ? s!.searches[s!.searches.length - 1] : undefined;
+      const h = last ? heat(last.distM) : null;
+      return { title: "They're in your zone. Stay still!", sub: h ? `Their last look was ${HEAT_LABEL[h].toLowerCase()}.` : "Play your cards while you can.", extra: h ? heatBar(h) : null };
+    }
     const q = openQuestion(s!);
-    if (q?.status === "travelling") return { title: "The seekers are doing a thermometer", sub: "You'll get a question when they stop." };
+    if (q?.status === "travelling" && !hiding()) return { title: "The seekers are doing a thermometer", sub: "You'll get a question when they stop." };
+    if (hiding()) return seekersNews(t);
     return { title: `Hiding at ${s!.hider.zone ? plainName(s!.hider.zone.name) : "your station"}`, sub: "Sit tight. Tap a card to play it, or the map to shift about in your zone." };
+  }
+
+  const heatBar = (h: Heat) => el("div", { class: `heat ${h}` }, el("i"), el("i"), el("i"), el("i"));
+
+  /** What the computer seekers are up to, for the hider watching them. */
+  function seekersNews(t: number): Coach {
+    const at = positionOf(s!, "seeker", t);
+    const trip = s!.seeker.trip && t < s!.seeker.trip.arrive ? s!.seeker.trip : null;
+    const home = `You're hiding at ${plainName(s!.hider.zone?.name ?? "your station")}.`;
+    const km = haversine(at.pos, positionOf(s!, "hider", t).pos);
+    const far = `They're ${formatDistance(Math.max(MILE_M / 4, Math.round(km / (MILE_M / 4)) * (MILE_M / 4)))} away.`;
+    const thermo = openQuestion(s!)?.status === "travelling";
+    if (trip && thermo) return { title: "The seekers are doing a thermometer", sub: `${far} They'll ask if they got hotter or colder.`, extra: journey(trip, t) };
+    if (trip) return { title: at.riding ? `The seekers are on the ${at.line}` : "The seekers are on the move", sub: `${far} ${home}`, extra: journey(trip, t) };
+    if (s!.frozenUntil !== undefined && t < s!.frozenUntil) return { title: "The seekers are frozen", sub: `Until ${formatTime(s!.frozenUntil)}. ${home}` };
+    const busy = blockingCurse(s!, t, "questions") ?? blockingCurse(s!, t, "transit");
+    if (busy) return { title: "Your curse is holding them up", sub: `${curseOf(busy).name}. ${far}` };
+    return { title: "The seekers are thinking...", sub: `${far} ${home}` };
+  }
+
+  /** Choose a good hiding place for the player: one of the harder ones, at random. */
+  function surprise() {
+    const ctx = botContext();
+    if (!ctx || !s || !game) return;
+    const t = now();
+    const far = 2 * game.config.zoneRadiusM;
+    for (let k = 0; k < 8; k++) {
+      const zone = chooseZone(ctx, Math.floor(Math.random() * 2 ** 31), game.config.origin, far);
+      if (!zone) return;
+      const trip = planTrip(ctx.tt, positionOf(s, "hider", t).pos, zone, t, game.config.walk, { toName: plainName(zone.name) });
+      if (trip.arrive > hideEnd(game.config)) continue;
+      goTo = { who: "hider", pos: { lat: zone.lat, lon: zone.lon }, name: plainName(zone.name), trip };
+      host.render();
+      host.fit(trip.legs.flatMap((l) => l.path), 300);
+      return;
+    }
+    host.setStatus("No good place found from here. Tap the map to choose one.", true);
   }
 
   const coachBar = (c: Coach) =>
@@ -1725,7 +1854,7 @@ export function createSim(host: SimHost) {
       el("div", { class: "words" }, curseText(info, game!.config.size).text),
       playing && live && forSeeker && info.duration.kind === "untilCleared" ? el("button", { class: "accent", onclick: () => dispatch({ type: "clearCurse", card: c.card }, "seeker") }, "We've done it") : null,
       // On a journey the app counts the stops itself.
-      playing && live && c.key === RAIL_TYCOON && !(s!.seeker.trip && t < s!.seeker.trip.arrive)
+      playing && live && !hiding() && c.key === RAIL_TYCOON && !(s!.seeker.trip && t < s!.seeker.trip.arrive)
         ? el("button", { onclick: () => dispatch({ type: "railStop", card: c.card, manual: true }, by) }, "Seekers stopped at a station: hider draws")
         : null,
       playing && live && forSeeker && c.key === "curse-long-shot"
@@ -1742,7 +1871,8 @@ export function createSim(host: SimHost) {
           )
         : null,
       // Bonuses can still be claimed after a curse is cleared (the egg can crack later).
-      playing && b && !c.bonusMin ? el("button", { title: `Gives the hider ${sized(b.min, game!.config.size)} minutes`, onclick: () => dispatch({ type: "curseBonus", card: c.card }, by) }, `${b.when} (+${sized(b.min, game!.config.size)} min)`) : null,
+      // The computer seekers own up to those themselves.
+      playing && b && !c.bonusMin && !hiding() ? el("button", { title: `Gives the hider ${sized(b.min, game!.config.size)} minutes`, onclick: () => dispatch({ type: "curseBonus", card: c.card }, by) }, `${b.when} (+${sized(b.min, game!.config.size)} min)`) : null,
       playing && c.key === "curse-sniper" && !c.used && t >= c.endsAt! ? el("button", { onclick: () => dispatch({ type: "curseBonus", card: c.card }, by) }, "No photo in time: hider draws five") : null,
       ),
     );
@@ -1769,7 +1899,7 @@ export function createSim(host: SimHost) {
           cardFace(x.card, { size: game!.config.size }),
           el("div", {},
           el("div", { class: "state" }, `${x.zone.name}: worth ${trapValue(s!, x, t)} min`),
-          s!.foundAt === undefined
+          s!.foundAt === undefined && !hiding()
             ? el("button", { title: "It also springs by itself on a journey through the station", onclick: () => dispatch({ type: "springTrap", card: x.card }, forSeeker ? "seeker" : "hider") }, forSeeker ? "We went through it" : "They went through it")
             : null,
           ),
@@ -1833,7 +1963,7 @@ export function createSim(host: SimHost) {
     const w = questionWords(q);
     const face = questionFace({ category: q.category, big: w.big, text: w.text });
     const wrap = (title: string, sub: string | undefined, ...rest: (HTMLElement | null)[]) =>
-      el("div", { class: "answering" }, face, el("div", {}, el("strong", { class: "ask-title" }, title), sub ? el("div", { class: "muted" }, sub) : null, rest));
+      el("div", { class: "answering" }, face, el("div", {}, el("div", { class: "asks", style: `--cat:${categoryStyle(q.category).color}` }, q.category === "photo" ? `Photo: ${w.big}` : q.category === "thermometer" ? `We travelled ${w.big}. Are we hotter or colder?` : w.text), el("strong", { class: "ask-title" }, title), sub ? el("div", { class: "muted" }, sub) : null, rest));
     const swap = (card?: number) => {
       const m = randomReplacement(menuNow(), s!.asked, q, Math.random);
       if (!m) return host.setStatus("No other question in that category to swap to", true);
@@ -1843,7 +1973,7 @@ export function createSim(host: SimHost) {
     if (q.mustRandomize && canSwap(q)) return wrap("This one must be swapped", "The Curse of the Chasm randomizes it. It costs you no card.", big("Swap the question", () => swap()));
 
     const late = q.deadline !== undefined && t > q.deadline;
-    const due = q.deadline === undefined ? undefined : late ? "Your answer is overdue!" : `Answer by ${formatTime(q.deadline)}`;
+    const due = hiding() ? "Take your time: the clock is waiting for you." : q.deadline === undefined ? undefined : late ? "Your answer is overdue!" : `Answer by ${formatTime(q.deadline)}`;
     const veto = hand.find((c) => cardType(c).key === POWERUPS.veto);
     const rand = hand.find((c) => cardType(c).key === POWERUPS.randomize);
     const canLie = s!.curses.some((c) => c.key === "curse-trickster" && !c.used && tricksterCovers(s!, c, q));
@@ -2038,7 +2168,7 @@ export function createSim(host: SimHost) {
     const asked = hider && !!q && (q.status === "pending" || (!!q.mustRandomize && canSwap(q)));
     const nCurses = curseList().length + s!.traps.filter((x) => x.sprungAt === undefined).length;
     const tabs: { id: typeof tab; label: string; n?: number }[] = [
-      { id: "main", label: hider ? (asked ? "Question" : "My cards") : "Ask", n: hider && !asked ? s!.hider.hand.length : undefined },
+      { id: "main", label: hider ? (asked ? "Question" : "Cards") : "Ask", n: hider && !asked ? s!.hider.hand.length : undefined },
       { id: "curses", label: "Curses", n: nCurses },
       { id: "answers", label: "Answers", n: s!.questions.length },
       { id: "more", label: "More" },
@@ -2056,7 +2186,7 @@ export function createSim(host: SimHost) {
     if (picking) return el("div", { class: "dock brief" }, coachBar({ title: picking, actions: [big("Cancel", () => host.cancelPick(), { plain: true })] }));
     if (goTo) return el("div", { class: "dock" }, goCard());
     // Nothing to do yet but watch the clock.
-    if (solo() && phase(s!, t) === "hiding") return el("div", { class: "dock brief" }, coachBar(seekerCoach(t)));
+    if (solo() && !hiding() && phase(s!, t) === "hiding") return el("div", { class: "dock brief" }, coachBar(seekerCoach(t)));
     return el(
       "div",
       { class: `dock${tucked ? " tucked" : ""}` },
@@ -2371,7 +2501,7 @@ export function createSim(host: SimHost) {
   /** A fresh round with the same setup and the same kind of hider. */
   function playAgain() {
     if (!game) return;
-    newHider = game.config.hider;
+    newMode = hiding() ? "hide" : solo() ? "seek" : "two";
     newExpansion = !!game.config.expansion1;
     if (game.config.ruleset === "expert") newExpertDeck = !!game.config.deck;
     game = null;
@@ -2419,7 +2549,8 @@ export function createSim(host: SimHost) {
     };
     for (const q of s.questions) {
       const qq = q.question;
-      if (!qq || q.status !== "answered") continue;
+      // The hider sees what a question is about while deciding.
+      if (!qq || !(q.status === "answered" || (view === "hider" && q.status === "pending"))) continue;
       if (qq.type === "radar" || qq.type === "tentacles")
         L.circle([qq.seeker.lat, qq.seeker.lon], { radius: qq.radiusM, color: categoryStyle(q.category).color, weight: 2.5, dashArray: "8 6", fill: false, renderer: r })
           .bindTooltip(describeAsked(q))
@@ -2482,7 +2613,7 @@ export function createSim(host: SimHost) {
       layer.clearLayers();
       return;
     }
-    host.cellLayer.setGrid(game && (view !== "hider" || !s?.hider.zone || s.foundAt !== undefined) ? grid : null);
+    host.cellLayer.setGrid(game && (view !== "hider" || hiding() || !s?.hider.zone || s.foundAt !== undefined) ? grid : null);
     drawLayer();
   }
 
