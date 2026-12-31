@@ -696,11 +696,16 @@ async function calculate(forGame = false): Promise<boolean> {
   }
   setStatus(`${state.zones.length} hiding zones reachable by ${formatTime(hideEnd)}. Scoring them...`);
   await nextFrame();
+  const area = state.feedArea ? placesKey(state.feedArea.bbox) : "";
+  const moved = state.placesArea !== area;
+  if (moved) {
+    state.placesArea = area;
+    dropPlaces();
+  }
   scoreDifficulty();
   if (playing()) sim.fitPossible();
   // Fetch places for the same area once, so questions work straight away.
-  if (state.feedArea && state.placesArea !== JSON.stringify(state.feedArea.bbox)) {
-    state.placesArea = JSON.stringify(state.feedArea.bbox);
+  if (area && moved) {
     const places = loadPlaces(true);
     // A game starts at once; its place questions join in when they arrive.
     if (!forGame) await places;
@@ -722,7 +727,8 @@ function scoreDifficulty(quiet = false) {
   );
   if (playing()) setStatus("");
   else if (!quiet) setStatus(`${state.zones.length} hiding zones reachable. Difficulty scored in ${Math.round(performance.now() - t)} ms.`);
-  render();
+  if (quiet) renderSoon();
+  else render();
 }
 
 /** Which stations the seekers' own station comes from for name length. */
@@ -761,24 +767,37 @@ const PLACES_MAX_AGE_MS = 14 * 24 * 3600_000;
 const PLACES_RETRY_S = [20, 60, 180, 600];
 /** The latest load; an older one still waiting for a server stops there. */
 let placesRun = 0;
+/** Categories from the user's own file, which loading by itself never replaces. */
+const ownPlaces = new Set<string>();
+
+/** What decides which places are needed: the area, and the wider margins of a large game. */
+const placesKey = (bbox: BBox) => JSON.stringify([bbox, state.settings.size === "large"]);
+
+/** The game has moved: another city's places would give wrong answers here. */
+function dropPlaces() {
+  placesRun++;
+  state.placesLoading = false;
+  for (const c of POI_CATEGORIES) if (!ownPlaces.has(c.key)) state.sets.delete(c.key);
+}
 
 async function loadPlaces(useSaved = false, retry = 0) {
   const pts: LatLon[] = state.zones.length ? state.zones : (state.feed?.stations ?? []);
   if (!pts.length) return setStatus("Calculate reachable zones first", true);
   const run = ++placesRun;
   const large = state.settings.size === "large";
-  const areaNow = () => JSON.stringify([state.feedArea?.bbox ?? bboxOf(pts), state.settings.size]);
-  const area = areaNow();
-  const stale = () => run !== placesRun || area !== areaNow();
+  const area = placesKey(state.feedArea?.bbox ?? bboxOf(pts));
+  const stale = () => run !== placesRun;
+  // Asked for by hand: these replace the user's own.
+  if (!useSaved) ownPlaces.clear();
   // Mid-game, and when trying again, nobody is waiting for these messages.
   const say = (msg: string, error = false) => (retry || playing() || sim.isStarting() ? undefined : setStatus(msg, error));
   const all: FeatureSet[] = [];
   const use = (sets: FeatureSet[]) => {
     all.push(...sets);
-    for (const s of sets) state.sets.set(s.key, s);
+    for (const s of sets) if (!ownPlaces.has(s.key)) state.sets.set(s.key, s);
     applyQuestions();
     sim.placesChanged();
-    render();
+    renderSoon();
   };
   state.placesLoading = true;
   try {
@@ -786,8 +805,8 @@ async function loadPlaces(useSaved = false, retry = 0) {
     if (stale()) return;
     const have = saved?.area === area && Date.now() - saved.at < PLACES_MAX_AGE_MS ? saved.sets : [];
     if (have.length) use(have.map((x) => makeFeatureSet(x.key, x.label, x.features)));
-    const missing = POI_CATEGORIES.filter((c) => !have.some((x) => x.key === c.key));
-    const { sets, failed } = await fetchPois(
+    const missing = POI_CATEGORIES.filter((c) => !ownPlaces.has(c.key) && !have.some((x) => x.key === c.key));
+    const { failed } = await fetchPois(
       pts,
       {
         padM: large ? 15 * MILE_M : 3 * MILE_M,
@@ -808,7 +827,7 @@ async function loadPlaces(useSaved = false, retry = 0) {
       missing,
     );
     if (stale()) return;
-    if (sets.length) scoreDifficulty(true);
+    if (all.length) scoreDifficulty(true);
     const n = all.reduce((a, s) => a + s.features.length, 0);
     const wait = PLACES_RETRY_S[retry];
     if (failed.length && wait !== undefined) setTimeout(() => !stale() && void loadPlaces(true, retry + 1), wait * 1000);
@@ -822,13 +841,16 @@ async function loadPlaces(useSaved = false, retry = 0) {
   } finally {
     if (run === placesRun) state.placesLoading = false;
   }
-  render();
+  renderSoon();
 }
 
 async function loadPlacesFile(file: File) {
   try {
     const sets = featureSetsFromGeoJson(JSON.parse(await file.text()));
-    for (const s of sets) state.sets.set(s.key, s);
+    for (const s of sets) {
+      ownPlaces.add(s.key);
+      state.sets.set(s.key, s);
+    }
     setStatus(`Loaded ${sets.reduce((a, s) => a + s.features.length, 0)} places from ${file.name}.`);
     applyQuestions();
     scoreDifficulty();
@@ -1415,7 +1437,23 @@ function rememberPlace(): () => void {
   };
 }
 
+let renderDue = false;
+/**
+ * Redraw for news from the background, but not under someone typing or
+ * choosing from a list: that would wipe it. Then it waits until they leave
+ * the box, and a moment longer so the tap that left it still lands.
+ */
+function renderSoon() {
+  const f = document.activeElement;
+  const typing = f && app.contains(f) && (f.matches("select, textarea") || (f instanceof HTMLInputElement && !["checkbox", "radio", "button", "file"].includes(f.type)));
+  if (!typing) return render();
+  if (renderDue) return;
+  renderDue = true;
+  f.addEventListener("blur", () => setTimeout(() => ((renderDue = false), renderSoon()), 300), { once: true });
+}
+
 function render() {
+  renderDue = false;
   const keep = rememberPlace();
   if (app.classList.contains("playing") !== playing()) {
     app.classList.toggle("playing");
