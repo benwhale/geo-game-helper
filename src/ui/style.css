@@ -495,6 +495,7 @@ button.accent:hover:not(:disabled) { background: #c94309; }
 .popup .row { margin-top: 12px; }
 .popup .card.banner { background: none; box-shadow: none; padding: 0; margin: 0; }
 .popup .card.banner > strong:first-child { font-size: 22px; }
+.popup > .asked { max-width: calc(100% - 64px); }
 .asked { display: inline-flex; align-items: center; gap: 8px; padding: 6px 15px; border-radius: 999px; background: var(--cat); color: #fff; font-weight: 700; }
 .asked .icon svg { display: block; width: 20px; height: 20px; }
 .answer { font-size: 60px; font-weight: 900; line-height: 1.05; letter-spacing: -.03em; margin: 16px 0 6px; color: var(--ink); overflow-wrap: anywhere; }
@@ -543,6 +544,7 @@ button.accent:hover:not(:disabled) { background: #c94309; }
   .answering > div:last-child { max-width: none; }
   .answering .acts button { flex: 1; }
   .popup { padding: 20px 18px; }
+  .gocard .coach { justify-content: center; }
   .popup .cards[data-scroll] { margin: 0 -18px; }
   .popup .cards.big .gcard { --w: 210px; }
   .popup > .gcard { min-height: 290px; }
