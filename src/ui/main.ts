@@ -4,9 +4,9 @@ import "./style.css";
 
 import { applyQuestion, CandidateGrid, type Zone } from "../core/candidates";
 import { scoreZones, type ZoneDifficulty } from "../core/difficulty";
-import { gtfsFeatureSets, isNonBusStation, type FeatureSet } from "../core/features";
+import { gtfsFeatureSets, isNonBusStation, makeFeatureSet, type FeatureSet } from "../core/features";
 import { effectivePreset, formatDistance, PRESETS, RULESETS, type GameSize, type Ruleset } from "../core/game";
-import { bboxOf, MILE_M, offset, snapBox, type BBox, type LatLon } from "../core/geo";
+import { bboxOf, haversine, MILE_M, offset, snapBox, type BBox, type LatLon } from "../core/geo";
 import {
   addDays,
   buildTimetable,
@@ -18,7 +18,7 @@ import {
   type GtfsFeed,
   type Timetable,
 } from "../core/gtfs";
-import { featureSetsFromGeoJson, fetchPois } from "../core/poi";
+import { featureSetsFromGeoJson, fetchPois, POI_CATEGORIES } from "../core/poi";
 import {
   describeQuestion,
   MissingFeaturesError,
@@ -29,7 +29,7 @@ import { COMPASS, photoTarget, rollPhoto, type Compass, type PhotoRoll } from ".
 import { CellLayer } from "./cellLayer";
 import { el, field, filePicker, options } from "./dom";
 import { questionForm } from "./questionForm";
-import { loadFile, loadJson, saveFile, saveJson } from "./store";
+import { loadFile, loadJson, loadValue, saveFile, saveJson, saveValue } from "./store";
 import { createSim } from "./sim";
 import { categoryStyle, COLORS, difficultyColor, icon, ICONS, LOGO } from "./theme";
 
@@ -142,7 +142,17 @@ function setStatus(msg: string, error = false) {
     s.textContent = msg;
     s.className = error ? "status error" : "status";
   }
+  // While playing, the same line is a message over the map that goes away.
+  for (const x of document.querySelectorAll(".js-status")) {
+    x.textContent = msg;
+    x.classList.toggle("error", error);
+  }
+  clearTimeout(statusTimer);
+  if (msg && playing() && !pickCallback) statusTimer = window.setTimeout(() => state.status === msg && setStatus(""), 6000);
 }
+let statusTimer = 0;
+/** The map fills the screen with the game's cards over it. */
+const playing = () => state.tab === "play" && sim.hasGame();
 
 const nextFrame = () => new Promise((r) => setTimeout(r, 20));
 
@@ -165,11 +175,14 @@ const markerLayer = L.layerGroup().addTo(map);
 
 /** Keep fitted bounds clear of the bottom sheet on a phone. */
 function fitTo(b: L.LatLngBoundsExpression) {
-  const sheet = narrow.matches ? panel.getBoundingClientRect().height : 0;
-  map.fitBounds(b, { paddingTopLeft: [8, 8], paddingBottomRight: [8, 8 + sheet] });
+  const covered = (narrow.matches || playing()) && !sim.isStarting();
+  const top = playing() ? hudBox.getBoundingClientRect().height : 0;
+  const sheet = covered ? Math.min(panel.getBoundingClientRect().height, map.getSize().y - top - 120) : 0;
+  map.fitBounds(b, { paddingTopLeft: [8, 8 + top], paddingBottomRight: [8, 8 + sheet] });
 }
 
 let pickCallback: ((p: LatLon) => void) | null = null;
+let pickPrompt = "";
 
 /** Sheet height to go back to once a pick ends, if it was lowered for the pick. */
 let sheetBeforePick: (typeof SHEETS)[number] | null = null;
@@ -178,11 +191,13 @@ function pickOnMap(prompt: string, cb: (p: LatLon) => void) {
   pickCallback = cb;
   document.body.classList.add("picking");
   // On a phone, lower the sheet so there is map to tap.
-  if (narrow.matches && sheet !== "sheet-peek") {
+  if (narrow.matches && !playing() && sheet !== "sheet-peek") {
     sheetBeforePick ??= sheet;
     setSheet("sheet-peek");
   }
-  setStatus(prompt);
+  pickPrompt = prompt;
+  setStatus(playing() ? "" : prompt);
+  if (playing()) render();
 }
 
 /** Leave picking mode, raising the sheet back up if it was lowered. */
@@ -197,6 +212,7 @@ function cancelPick() {
   if (!pickCallback) return false;
   endPick();
   setStatus("Cancelled picking a spot.");
+  if (playing()) render();
   return true;
 }
 
@@ -211,8 +227,9 @@ map.on("click", (e: L.LeafletMouseEvent) => {
     const cb = pickCallback;
     endPick();
     setStatus("");
+    if (playing()) render();
     cb(p);
-  }
+  } else if (playing()) sim.mapTap(p);
 });
 
 function locate(cb: (p: LatLon) => void) {
@@ -591,25 +608,28 @@ async function loadFeeds(
 
 const fmtDate = (d: string) => `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`;
 
-async function calculate() {
+/** Work out the hiding zones. Returns whether there are any. */
+async function calculate(forGame = false): Promise<boolean> {
   const s = state.settings;
-  if (!s.origin) return setStatus("Set the hider's start point on the map first", true);
+  const fail = (msg: string) => (setStatus(msg, true), false);
+  if (!s.origin) return fail("Set the hider's start point on the map first");
+  // A game somewhere a hand-loaded timetable doesn't reach: use the server's instead.
+  if (forGame && state.serverTimetables && state.feed && !state.feedArea && !state.feed.stations.some((x) => haversine(x, s.origin!) < 5000)) state.feed = null;
   // With the app's server, timetables follow the start point and date.
   // A zip the user loaded themselves is never replaced.
   if (state.serverTimetables && (!state.feed || state.feedArea) && !areaCovers(s.origin)) {
-    if (!(await fetchAreaTimetables(s.origin))) return;
+    if (!(await fetchAreaTimetables(s.origin))) return false;
   }
-  if (!state.feed) return setStatus("Load a GTFS timetable first", true);
+  if (!state.feed) return fail("Load a GTFS timetable first");
   if (!feedCoversDay(state.feed, serviceDate()) && state.feedFiles) {
     await loadFeeds(state.feedFiles, false);
-    if (!state.feed || !feedCoversDay(state.feed, serviceDate())) return;
+    if (!state.feed || !feedCoversDay(state.feed, serviceDate())) return false;
   }
   setStatus("Building the timetable for that day...");
   await nextFrame();
   if (!state.tt || state.tt.date !== serviceDate()) state.tt = buildTimetable(state.feed, serviceDate());
   if (state.tt.length === 0) {
-    setStatus(`No services run on ${s.date} in this timetable. Pick another date.`, true);
-    return;
+    return fail(`No services run on ${s.date} in this timetable. Pick another date.`);
   }
   setStatus("Finding everywhere the hider can reach...");
   await nextFrame();
@@ -645,19 +665,23 @@ async function calculate() {
         : "Nothing is reachable. Check the date, time and start point.",
       true,
     );
-    return;
+    return false;
   }
   setStatus(`${state.zones.length} hiding zones reachable by ${formatTime(hideEnd)}. Scoring them...`);
   await nextFrame();
   scoreDifficulty();
+  if (playing()) sim.fitPossible();
   // Fetch places for the same area once, so questions work straight away.
   if (state.feedArea && state.placesArea !== JSON.stringify(state.feedArea.bbox)) {
     state.placesArea = JSON.stringify(state.feedArea.bbox);
-    await loadPlaces();
+    const places = loadPlaces(true);
+    // A game starts at once; its place questions join in when they arrive.
+    if (!forGame) await places;
   }
+  return true;
 }
 
-function scoreDifficulty() {
+function scoreDifficulty(quiet = false) {
   if (!state.zones.length || !state.settings.origin) return;
   const t = performance.now();
   state.difficulty = scoreZones(
@@ -669,9 +693,8 @@ function scoreDifficulty() {
     },
     state.sets,
   );
-  setStatus(
-    `${state.zones.length} hiding zones reachable. Difficulty scored in ${Math.round(performance.now() - t)} ms.`,
-  );
+  if (playing()) setStatus("");
+  else if (!quiet) setStatus(`${state.zones.length} hiding zones reachable. Difficulty scored in ${Math.round(performance.now() - t)} ms.`);
   render();
 }
 
@@ -699,27 +722,51 @@ function applyQuestions() {
   });
 }
 
-async function loadPlaces() {
+/** Places fetched before for an area, so a refresh mid-game doesn't ask the public servers again. */
+interface SavedPlaces {
+  area: string;
+  at: number;
+  sets: { key: string; label: string; features: FeatureSet["features"] }[];
+}
+const PLACES_MAX_AGE_MS = 14 * 24 * 3600_000;
+
+async function loadPlaces(useSaved = false) {
   const pts: LatLon[] = state.zones.length ? state.zones : (state.feed?.stations ?? []);
   if (!pts.length) return setStatus("Calculate reachable zones first", true);
   const large = state.settings.size === "large";
+  const area = JSON.stringify([state.feedArea?.bbox ?? bboxOf(pts), state.settings.size]);
+  // Mid-game, only problems are worth a message over the map.
+  const say = (msg: string, error = false) => (playing() || sim.isStarting() ? undefined : setStatus(msg, error));
   try {
-    const { sets, failed } = await fetchPois(pts, {
-      padM: large ? 15 * MILE_M : 3 * MILE_M,
-      sparsePadM: large ? 60 * MILE_M : 40 * MILE_M,
-      onProgress: (done, total) => setStatus(`Fetching places from OpenStreetMap (${done + 1} of ${total})...`),
-    });
-    for (const s of sets) state.sets.set(s.key, s);
-    const n = sets.reduce((a, s) => a + s.features.length, 0);
-    setStatus(
+    const saved = useSaved ? await loadValue<SavedPlaces>("places") : undefined;
+    const have = saved?.area === area && Date.now() - saved.at < PLACES_MAX_AGE_MS ? saved.sets : [];
+    const old = have.map((x) => makeFeatureSet(x.key, x.label, x.features));
+    const missing = POI_CATEGORIES.filter((c) => !have.some((x) => x.key === c.key));
+    const { sets, failed } = await fetchPois(
+      pts,
+      {
+        padM: large ? 15 * MILE_M : 3 * MILE_M,
+        sparsePadM: large ? 60 * MILE_M : 40 * MILE_M,
+        onProgress: (done, total) => say(`Fetching places from OpenStreetMap (${done + 1} of ${total})...`),
+      },
+      missing,
+    );
+    // The area may have changed while the servers were thinking.
+    if (area !== JSON.stringify([state.feedArea?.bbox ?? bboxOf(pts), state.settings.size])) return;
+    const all = [...old, ...sets];
+    for (const s of all) state.sets.set(s.key, s);
+    if (sets.length)
+      void saveValue("places", { area, at: Date.now(), sets: all.map(({ key, label, features }) => ({ key, label, features })) } satisfies SavedPlaces);
+    const n = all.reduce((a, s) => a + s.features.length, 0);
+    applyQuestions();
+    scoreDifficulty(true);
+    say(
       `Loaded ${n} places.` +
         (failed.length ? ` Could not fetch: ${failed.map((f) => f.key).join(", ")} (try again later).` : ""),
       failed.length > 0,
     );
-    applyQuestions();
-    scoreDifficulty();
   } catch (e) {
-    setStatus(`Fetching places failed: ${(e as Error).message}`, true);
+    say(`Fetching places failed: ${(e as Error).message}`, true);
   }
   render();
 }
@@ -756,7 +803,7 @@ const step = (n: number, title: string) => el("h2", { class: "step" }, el("b", {
 
 /** Bottom sheet height on a phone: peek, half or full. */
 const SHEETS = ["sheet-peek", "sheet-half", "sheet-full"] as const;
-let sheet: (typeof SHEETS)[number] = "sheet-half";
+let sheet: (typeof SHEETS)[number] = state.tab === "play" ? "sheet-full" : "sheet-half";
 function setSheet(next: (typeof SHEETS)[number]) {
   app.classList.remove(sheet);
   sheet = next;
@@ -938,7 +985,7 @@ function setupSection(): HTMLElement {
         field("Seeker travel horizon (min)", num(s.seekerHorizonMin, (v) => update({ seekerHorizonMin: v }))),
       ),
     ),
-    el("div", { style: "margin-top:12px" }, el("button", { class: "primary wide", onclick: calculate }, "Calculate reachable zones")),
+    el("div", { style: "margin-top:12px" }, el("button", { class: "primary wide", onclick: () => void calculate() }, "Calculate reachable zones")),
 
     step(3, "Places (optional)"),
     el(
@@ -946,7 +993,7 @@ function setupSection(): HTMLElement {
       { class: "muted" },
       "Museums, parks, hospitals and so on, for matching, measuring and tentacle questions. Stations come from the timetable.",
     ),
-    el("button", { class: "wide", onclick: loadPlaces }, "Load from OpenStreetMap"),
+    el("button", { class: "wide", onclick: () => void loadPlaces() }, "Load from OpenStreetMap"),
     el("div", { class: "or" }, "or use your own"),
     filePicker({
       label: "Choose GeoJSON",
@@ -1289,7 +1336,52 @@ function seekerSection(): HTMLElement {
   );
 }
 
+let advancedOpen = false;
+const hudBox = app.appendChild(el("div", { id: "hud" }));
+const popupBox = app.appendChild(el("div", { id: "popup" }));
+popupBox.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") popupBox.querySelector<HTMLElement>(".popup > .x")?.click();
+});
+
+/** Redrawing replaces every element: put back the sideways scrolling of card rows and the keyboard focus. */
+function rememberPlace(): () => void {
+  const at = new Map([...app.querySelectorAll<HTMLElement>("[data-scroll]")].map((x) => [x.dataset.scroll, x.scrollLeft]));
+  const body = [".dockbody", ".popup"].map((c) => [c, app.querySelector(c)?.scrollTop ?? 0] as const);
+  const popupKey = popupBox.firstElementChild?.getAttribute("data-key");
+  const name = (x: Element) => x.getAttribute("aria-label") ?? x.textContent;
+  const f = document.activeElement;
+  const focused = f instanceof HTMLButtonElement && app.contains(f) ? name(f) : null;
+  return () => {
+    for (const x of app.querySelectorAll<HTMLElement>("[data-scroll]")) x.scrollLeft = at.get(x.dataset.scroll) ?? 0;
+    for (const [c, top] of body) {
+      const x = app.querySelector(c);
+      if (x && (c !== ".popup" || popupBox.firstElementChild?.getAttribute("data-key") === popupKey)) x.scrollTop = top;
+    }
+    if (focused) [...app.querySelectorAll("button")].find((b) => name(b) === focused)?.focus({ preventScroll: true });
+  };
+}
+
 function render() {
+  const keep = rememberPlace();
+  if (app.classList.contains("playing") !== playing()) {
+    app.classList.toggle("playing");
+    map.invalidateSize({ animate: false });
+  }
+  const game = state.tab === "play" ? sim.screen() : null;
+  // A pop-up slides in when it is new, not each time it is redrawn.
+  const before = popupBox.firstElementChild?.getAttribute("data-key");
+  popupBox.replaceChildren(...(game?.popup ? [game.popup] : []));
+  const isNew = game?.popup && game.popup.getAttribute("data-key") !== before;
+  if (isNew) game.popup!.classList.add("new");
+  hudBox.replaceChildren(...(game?.hud ? [game.hud] : []));
+  if (game?.dock) {
+    panel.replaceChildren(game.dock);
+    keep();
+    app.style.setProperty("--dock-h", `${panel.getBoundingClientRect().height}px`);
+    if (isNew) popupBox.querySelector<HTMLElement>(".popup")?.focus();
+    drawMap();
+    return;
+  }
   const scroll = panel.scrollTop;
   const logo = el("span");
   logo.innerHTML = LOGO;
@@ -1323,6 +1415,7 @@ function render() {
               "aria-selected": String(state.tab === t),
               onclick: () => {
                 state.tab = t;
+                if (t === "play" && !sim.hasGame()) setSheet("sheet-full");
                 persist();
                 render();
               },
@@ -1335,15 +1428,16 @@ function render() {
       ),
       el("div", { id: "status", class: state.error ? "status error" : "status" }, state.status),
     ),
+    ...(state.tab === "play" ? [el("h2", { class: "title" }, "New game"), sim.startScreen()] : []),
     el(
       "details",
-      { class: "setup", open: !state.result },
-      el("summary", {}, "Game setup", icon(ICONS.gear)),
+      { class: "setup", open: state.tab === "play" ? advancedOpen : !state.result, ontoggle: (e: Event) => state.tab === "play" && (advancedOpen = (e.target as HTMLDetailsElement).open) },
+      el("summary", {}, state.tab === "play" ? "Advanced setup" : "Game setup", icon(ICONS.gear)),
       setupSection(),
     ),
-    el("h2", { class: "title" }, { hider: "Where can I hide?", seeker: "Where could they be?", play: "Simulated game" }[state.tab]),
-    state.tab === "hider" ? hiderSection() : state.tab === "seeker" ? seekerSection() : sim.section(),
+    ...(state.tab === "play" ? [] : [el("h2", { class: "title" }, state.tab === "hider" ? "Where can I hide?" : "Where could they be?"), state.tab === "hider" ? hiderSection() : seekerSection()]),
   );
+  keep();
   panel.scrollTop = scroll;
   drawMap();
 }
@@ -1356,8 +1450,28 @@ const sim = createSim({
   render: () => render(),
   setStatus,
   pick: pickOnMap,
+  picking: () => (pickCallback ? pickPrompt : null),
+  cancelPick: () => void cancelPick(),
   locate,
-  calculate,
+  calculate: () => calculate(true),
+  update: (patch) => {
+    Object.assign(state.settings, patch);
+    persist();
+  },
+  fit: (points, padM) => {
+    if (!points.length) return;
+    const b = bboxOf(points, padM);
+    fitTo([
+      [b.minLat, b.minLon],
+      [b.maxLat, b.maxLon],
+    ]);
+  },
+  look: (p, zoom) => map.setView([p.lat, p.lon], zoom),
+  leave: () => {
+    state.tab = "seeker";
+    persist();
+    render();
+  },
   walkOpts,
   stationSetKey,
 });

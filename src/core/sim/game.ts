@@ -81,7 +81,7 @@ export interface PhotoAnswer {
   credit?: { title: string; url: string; author?: string; license?: string };
 }
 
-export type SimQuestionStatus = "travelling" | "pending" | "answered" | "vetoed" | "randomized";
+export type SimQuestionStatus = "travelling" | "pending" | "answered" | "vetoed" | "randomized" | "void";
 
 export interface SimQuestion extends AskedQuestion {
   askedAt: number;
@@ -115,6 +115,8 @@ export type ActionBody =
   | { type: "veto"; qid: string; card: number }
   /** No card when the Curse of the Chasm forces it. */
   | { type: "randomize"; qid: string; card?: number; replacement: AskedQuestion }
+  /** The app couldn't answer for the computer (no photo or weather reading): the question is given back. */
+  | { type: "void"; qid: string }
   | { type: "keep"; cards: number[] }
   | { type: "discard"; cards: number[] }
   | {
@@ -1034,6 +1036,16 @@ function applyAction(s: SimState, a: Action): void {
       }
       return;
     }
+    case "void": {
+      const q = s.questions.find((x) => x.id === a.qid);
+      must(s.config.hider === "computer", "Only the computer hider can give a question back");
+      must(q && q.status === "pending", "No such question waiting for an answer");
+      q!.status = "void";
+      q!.answeredAt = t;
+      s.asked.splice(s.asked.lastIndexOf(q!.template), 1);
+      log(`No answer could be found for ${q!.label}. It doesn't count: ask it again or pick another.`);
+      return;
+    }
     case "veto":
     case "randomize": {
       const q = s.questions.find((x) => x.id === a.qid);
@@ -1281,6 +1293,17 @@ function applyAction(s: SimState, a: Action): void {
 
 export function compareActions(a: Action, b: Action): number {
   return a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/**
+ * When a new action should be stamped: at t, but always just after every
+ * action so far. With the clock stopped several happen at the same moment,
+ * and equal times would be ordered by id, which can put a later action
+ * first (after a reload, or from another tab) and make the rules reject it.
+ */
+export function stampAfter(actions: Action[], t: number): number {
+  const last = actions.reduce((m, a) => Math.max(m, a.at), -Infinity);
+  return t > last ? t : last + 0.001;
 }
 
 /**

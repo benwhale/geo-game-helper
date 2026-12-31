@@ -120,8 +120,25 @@ While it runs, `npm run phone` cannot use port 4173.
 
 ## Playing a simulated game
 
-The **Play a game** tab runs a whole round on the real timetable with a
-game clock you can pause, speed up (up to 60x) or skip forward.
+Open the **Play** tab, pick a city (or your own spot), pick who hides, and
+press **Start the game**. The app fetches the timetable, works out the hiding
+zones and opens the game: the map fills the screen, your cards sit along the
+bottom, and one line says what to do now.
+
+* **Ask:** tap a category card, then a question card. A radar shows its circle
+  on the map, and how many places a yes or a no would leave, before you ask.
+  Answers, photos and curses pop up large, with how far the map shrank.
+* **Travel:** tap the map. You see the journey (walks and coloured lines) and
+  press Go. Zoomed out, a tap means the nearest station.
+* **The clock against the computer** looks after itself: it stops while a
+  pop-up is open, runs at normal speed while you think, and runs fast while
+  you wait for a train or an answer. The skip button jumps to the next thing
+  that happens. Against a person you set the speed.
+* **The endgame against the computer:** each time you stop in the zone you
+  hear if you are cold, warm, hot or boiling, since you can't look around.
+  Walking within 30 m of the hider finds them, however fast the clock runs.
+* **Answers the app can't find:** if no photo or weather reading can be
+  fetched for the computer, the question is given back and earns it nothing.
 
 * **Against the computer:** it picks one of the harder zones it can reach,
   rides there, hides somewhere in the zone and answers every question
@@ -130,10 +147,10 @@ game clock you can pause, speed up (up to 60x) or skip forward.
   casts a curse at most every 15 game minutes once you've been seeking
   for 10, plays Draw 1, Expand 1 and Discard / Draw, and keeps curses over
   small time bonuses. It never plays Move.
-* **Against a person:** pick "A person" as the hider. Open the page in a
-  second tab or window and it joins the same game live; one side plays
-  Hider and the other Seekers (or play both yourself with "Both"). The
-  hider gets the true answer worked out for them and sends it.
+* **Against a person:** pick "A person" as the hider, then your side. Open
+  the page in a second tab or window and it joins the same game live. You can
+  swap sides at the top of the screen, to play both yourself. The hider gets
+  the true answer worked out for them and sends it.
 * **Photos, automatically:** photo questions are answered with a real
   geotagged photo from Wikimedia Commons (which includes the Geograph
   Britain and Ireland collection, so most of the UK is covered). The app
@@ -144,12 +161,11 @@ game clock you can pause, speed up (up to 60x) or skip forward.
   their own photo or a Street View screenshot). Expert Mode's random
   location rolls the spot first. Titles and links, which often name the
   place, stay hidden until the round ends.
-* **The card deck:** the hider's cards are drawn as cards: the draw deck
-  and discard pile on a table, new draws flipping over for you to tap the
-  ones to keep, and the hand as a grid. Tap a card to read it in full and
-  play, cast or discard it; when it needs other cards (a Discard, a
-  Duplicate, a curse's casting cost) tap those too. Seekers see how many
-  cards the hider holds, and the whole hand is revealed at the end.
+* **The card deck:** new draws pop up as big cards for you to tap the ones to
+  keep, and your hand sits along the bottom. Tap a card to read it in full and
+  play, cast or throw it away; when it needs other cards (a Discard, a
+  Duplicate, a curse's casting cost) it offers the ones that fit. Seekers see
+  how many cards the hider holds, and the whole hand is revealed at the end.
 * **Expansion Pack Vol. 1 (optional):** tick "Add Expansion Pack Vol. 1 to
   the deck" before starting a game to shuffle in its 80 cards: 50 more
   curses, bigger and percentage time bonuses, Discard 3 Draw 4, Draw 2
@@ -168,12 +184,11 @@ game clock you can pause, speed up (up to 60x) or skip forward.
   screen says which. To add a card as it turns up, see the top of
   `src/core/sim/expert.ts`.
 * **Ending:** the round ends when you find the hider, or when the seekers
-  press **Give up and reveal the hider** (twice). The result shows the
+  press **Give up** (twice, under More). The result shows the
   hider's total time with bonuses and their final hand, and **Play again**
   starts a new round with the same setup.
-* **Travel:** "Travel to..." plans the fastest timetable journey to where
-  you click and moves you along it as the clock runs. "I'm here" and
-  "GPS" set your position directly, for playing in the real world.
+* **Playing outdoors:** in a game against a person, "I'm here now" (after a
+  tap on the map) and "Use my location" (under More) set your position.
 * **Rules:** one question at a time, each asked once, answer deadlines,
   draw and keep per question, a 6-card hand, time bonuses that count only
   when still in hand, Veto, Randomize, Discard/Draw, Draw 1 Expand 1,
@@ -308,7 +323,8 @@ See [docs/design.md](docs/design.md) for the design, and
 * `src/core/sim/`: the simulated game: hider deck (`cards.ts`), timetable
   journeys with positions over time (`travel.ts`), the rules as a replayable
   action log (`game.ts`), the question menu (`menu.ts`), the computer hider
-  (`bot.ts`) and game codes and sync (`share.ts`).
+  (`bot.ts`), the clock and search hints (`pace.ts`), and game codes and sync
+  (`share.ts`).
 * `src/ui/`: the Leaflet map and panels (`sim.ts` for the Play tab).
 
 ## Data credits
