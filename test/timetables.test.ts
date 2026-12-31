@@ -97,20 +97,103 @@ describe("timetable service", () => {
     const svc = new TimetableService({
       cacheDir: dir,
       log: () => {},
+      retryWaitMs: [0, 0],
       download: async (_region, dest) => {
         await writeFile(dest, html ? "<html>Down for maintenance</html>" : zipOf(toyFiles()));
       },
     });
     const london = { minLat: 51.3, minLon: -0.4, maxLat: 51.7, maxLon: 0.2 };
     const a = await svc.day("london", DATE, london);
-    // Make the copy stale, then serve an HTML page as the "download".
-    const old = new Date(Date.now() - 2 * 86400_000);
+    // Make the copy too old to use as it is, then serve an HTML page as the "download".
+    const old = new Date(Date.now() - 8 * 86400_000);
     await utimes(join(dir, "regions", "london.zip"), old, old);
     html = true;
     const [b, c] = await Promise.all([svc.day("london", "20261211", london), svc.day("london", "20261214", london)]);
     expect(a).not.toBe(b);
     expect(b).not.toBe(c);
     expect(loadGtfsZip(new Uint8Array((await import("node:fs")).readFileSync(c))).stops.length).toBeGreaterThan(0);
+  });
+
+  it("tries again when a download is cut short", async () => {
+    const { mkdtemp, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { TimetableService } = await import("../server/timetables");
+    const full = zipOf(toyFiles());
+    let n = 0;
+    const svc = new TimetableService({
+      cacheDir: await mkdtemp(join(tmpdir(), "tt-")),
+      log: () => {},
+      retryWaitMs: [0, 0],
+      download: async (_region, dest) => writeFile(dest, n++ ? full : full.slice(0, full.length / 2)),
+    });
+    await svc.day("london", DATE, { minLat: 51.3, minLon: -0.4, maxLat: 51.7, maxLon: 0.2 });
+    expect(n).toBe(2);
+  });
+
+  it("leaves a source that is down alone for a while, and keeps other regions' days", async () => {
+    const { mkdtemp, writeFile, utimes } = await import("node:fs/promises");
+    const { existsSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { TimetableService } = await import("../server/timetables");
+    const dir = await mkdtemp(join(tmpdir(), "tt-"));
+    let down = false;
+    let n = 0;
+    const svc = new TimetableService({
+      cacheDir: dir,
+      log: () => {},
+      retryWaitMs: [0, 0],
+      download: async (region, dest) => {
+        if (region === "london") n++;
+        if (down && region === "london") throw new Error("down");
+        await writeFile(dest, zipOf(toyFiles()));
+      },
+    });
+    const box = { minLat: 51.3, minLon: -0.4, maxLat: 51.7, maxLon: 0.2 };
+    await svc.day("london", DATE, box);
+    const old = new Date(Date.now() - 3 * 86400_000);
+    await utimes(join(dir, "regions", "london.zip"), old, old);
+    down = true;
+    n = 0;
+    const day = await svc.day("london", DATE, box);
+    await expect.poll(() => n).toBe(3);
+    await new Promise((r) => setTimeout(r, 50));
+    await svc.day("london", DATE, box);
+    await svc.day("national_rail", DATE, box);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(n).toBe(3);
+    // Cutting today's rail copy leaves the day cut from London's older one.
+    expect(existsSync(day)).toBe(true);
+  });
+
+  it("plays with yesterday's copy at once, and fetches the new one meanwhile", async () => {
+    const { mkdtemp, writeFile, utimes, stat } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { TimetableService } = await import("../server/timetables");
+    const dir = await mkdtemp(join(tmpdir(), "tt-"));
+    let arrive = () => {};
+    let n = 0;
+    const svc = new TimetableService({
+      cacheDir: dir,
+      log: () => {},
+      retryWaitMs: [0, 0],
+      download: async (_region, dest) => {
+        if (n++) await new Promise<void>((r) => (arrive = r));
+        await writeFile(dest, zipOf(toyFiles()));
+      },
+    });
+    const london = { minLat: 51.3, minLon: -0.4, maxLat: 51.7, maxLon: 0.2 };
+    await svc.day("london", DATE, london);
+    const zip = join(dir, "regions", "london.zip");
+    const old = new Date(Date.now() - 2 * 86400_000);
+    await utimes(zip, old, old);
+    // Resolves although the second download is still held up.
+    await svc.day("london", DATE, london);
+    expect(n).toBe(2);
+    arrive();
+    await expect.poll(async () => Date.now() - (await stat(zip)).mtimeMs).toBeLessThan(86400_000);
   });
 
   it("serves National Rail like a region", async () => {
@@ -123,6 +206,7 @@ describe("timetable service", () => {
     const svc = new TimetableService({
       cacheDir: dir,
       log: () => {},
+      retryWaitMs: [0, 0],
       download: async (region, dest) => {
         asked.push(region);
         await writeFile(dest, zipOf(toyFiles()));

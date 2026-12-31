@@ -113,6 +113,10 @@ export async function fetchPois(
     padM: number;
     sparsePadM: number;
     onProgress?: (done: number, total: number) => void;
+    /** Each category as it arrives, so a game can use it without waiting for the rest. */
+    onSets?: (sets: FeatureSet[]) => void;
+    /** Checked before each category: true stops the rest. */
+    cancelled?: () => boolean;
     /** Overpass servers to try, in order. */
     urls?: string[];
   },
@@ -132,7 +136,12 @@ export async function fetchPois(
           lastError = `Overpass returned ${res.status}`;
           continue;
         }
-        const json = (await res.json()) as { elements: OverpassElement[] };
+        const json = (await res.json()) as { elements: OverpassElement[]; remark?: string };
+        // Running out of time or memory comes back as 200 with only some of the places, or none.
+        if (json.remark && /error/i.test(json.remark)) {
+          lastError = json.remark;
+          continue;
+        }
         // Try the server that worked first next time.
         if (k > 0) urls.unshift(...urls.splice(k, 1));
         return json;
@@ -143,11 +152,14 @@ export async function fetchPois(
     throw new Error(lastError || "No Overpass server answered");
   };
   for (const [n, c] of cats.entries()) {
+    if (opts.cancelled?.()) break;
     opts.onProgress?.(n, cats.length);
     const bbox = bboxOf(area, c.sparse ? opts.sparsePadM : opts.padM);
     try {
       const json = await query(overpassQuery([c], bbox));
-      sets.push(...featureSetsFromOverpass(json.elements, [c]));
+      const got = featureSetsFromOverpass(json.elements, [c]);
+      sets.push(...got);
+      opts.onSets?.(got);
     } catch (e) {
       failed.push({ key: c.key, error: (e as Error).message });
     }
