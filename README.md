@@ -155,7 +155,8 @@ bottom, and one line says what to do now.
   place would: your answers, where they have been and how warm each search
   was. They ask every kind of question except photos and weather, which they
   can't make use of. A curse with a task holds them up for about as long as
-  the task would take. They give up after 6, 9 or 18 hours (small, medium,
+  the task would take, and a few others slow every step; cards that do
+  nothing to a computer say so. They give up after 6, 9 or 18 hours (small, medium,
   large). Their thinking is in `src/core/sim/seeker.ts`.
 * **Against a person:** pick "A friend" under "Who hides?", then your side. Open
   the page in a second tab or window and it joins the same game live. You can

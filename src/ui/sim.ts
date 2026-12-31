@@ -7,7 +7,7 @@ import { formatDuration, formatTime } from "../core/gtfs";
 import { describeQuestion, MissingFeaturesError, type Question } from "../core/questions";
 import type { WalkOptions } from "../core/router";
 import { fetchWeather, thinPoints, WEATHER_METRICS } from "../core/weather";
-import { botActions, botCardPlays, chooseZone, stationStops, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
+import { botActions, botCardPlays, chooseZone, hidingSpot, stationStops, BOT_ANSWER_DELAY_S, computeAnswer, type BotContext } from "../core/sim/bot";
 import { CARD_BY_KEY, drawRule, expertDeck, POWERUPS, type Category } from "../core/sim/cards";
 import { costsCards, curseText, sized, spottyCategories } from "../core/sim/curses";
 import { DISCARD_ME, TIME_TRAP } from "../core/sim/expansion1";
@@ -57,7 +57,7 @@ import { decodeGame, encodeGame, isSavedGame, mergeActions, type SavedGame, type
 import { imageAsDataUrl, promptPhoto } from "../core/sim/photos";
 import { photoTarget, rollPhoto } from "../core/photo";
 import { heat, HEAT_LABEL, hiderWaitsUntil, nextEvent, nextWeekday, passesWithin, waitingUntil, type Heat } from "../core/sim/pace";
-import { ComputerSeeker, type SeekerContext } from "../core/sim/seeker";
+import { COMPUTER_IGNORES, ComputerSeeker, SLOWS_MIN, type SeekerContext } from "../core/sim/seeker";
 import { planTrip, type Trip } from "../core/sim/travel";
 import type { CellLayer } from "./cellLayer";
 import { el, field, filePicker } from "./dom";
@@ -1212,6 +1212,7 @@ export function createSim(host: SimHost) {
       [
         cardFace(id, { size, full: true }),
         hint ? el("p", { class: "state" }, hint) : null,
+        hiding() && COMPUTER_IGNORES.has(c.key) ? el("p", { class: "warnline" }, "This one does nothing to the computer. Pay a cost with it, or throw it away.") : null,
         needs && needs.n > 0
           ? pickable.length
             ? el(
@@ -1315,6 +1316,8 @@ export function createSim(host: SimHost) {
   function pace() {
     if (!solo() || !s || s.foundAt !== undefined || !isAutomationHost()) return;
     if (s.clock.held) return;
+    // The computer seekers can't move without the timetable, so time mustn't either.
+    if (hiding() && !botContext()) return void (s.clock.paused || setClock({ paused: true }));
     if (popup() || (hiding() && goTo) || (!hiding() && phase(s, now()) === "hiding")) {
       if (!s.clock.paused) setClock({ paused: true });
       return;
@@ -1345,7 +1348,7 @@ export function createSim(host: SimHost) {
   function skip() {
     // The computer hider sets off on the first tick: never jump before it has.
     tick();
-    if (!s || s.foundAt !== undefined) return;
+    if (!s || s.foundAt !== undefined || (hiding() && !botContext())) return;
     const t = now();
     let to = nextEvent(s, t, BOT_ANSWER_DELAY_S, view === "hider") ?? t + 300;
     if (hiding()) {
@@ -1496,7 +1499,7 @@ export function createSim(host: SimHost) {
       const px = host.map.latLngToContainerPoint([near.lat, near.lon]).distanceTo(at);
       // Zoomed out, a tap can't mean a street corner.
       if (phase(s, t) !== "endgame" && (px < 26 || host.map.getZoom() < 12)) {
-        to = { lat: near.lat, lon: near.lon };
+        to = who === "hider" && hiding() ? spotNear(near) : { lat: near.lat, lon: near.lon };
         name = plainName(near.name);
       } else if (haversine(p, near) < 1500) name = `a spot near ${plainName(near.name)}`;
     }
@@ -1549,7 +1552,8 @@ export function createSim(host: SimHost) {
     const t = now();
     const wait = g.trip.arrive - t;
     const final = phase(s!, t) === "endgame" && g.who === "seeker";
-    const late = g.who === "hider" && phase(s!, t) === "hiding" && g.trip.arrive > hideEnd(game!.config);
+    const by = phase(s!, t) === "hiding" ? hideEnd(game!.config) : phase(s!, t) === "moving" ? s!.hider.moving!.until : Infinity;
+    const late = g.who === "hider" && g.trip.arrive > by;
     return el(
       "div",
       { class: "gocard" },
@@ -1650,6 +1654,15 @@ export function createSim(host: SimHost) {
     const ph = phase(s!, t);
     if (ph === "found") return seekerCoach(t);
     if (s!.hider.pendingDraws.length) return { title: "You have new cards", actions: [big("Choose now", () => ((drawLater = false), host.render()), { svg: ICONS.cards })] };
+    if (hiding() && !botContext())
+      return {
+        title: "Waiting for the timetable",
+        sub: "The clock is stopped until it has loaded.",
+        actions: [big(loadingTimetable ? "Loading..." : "Load it now", loadTimetable, { disabled: loadingTimetable })],
+      };
+    // Seen from another tab, or with the cards tucked away.
+    if (openQuestion(s!)?.status === "pending")
+      return { title: "They've asked you a question", sub: hiding() ? "The clock is waiting for your answer." : undefined, actions: [big("Answer it", () => ((tab = "main"), (tucked = false), host.render()), { svg: ICONS.cards })] };
     const over = s!.hider.hand.length - s!.hider.maxHand;
     if (over > 0) return { title: `Too many cards: lose ${over}`, sub: "Tap a card to play it or throw it away." };
     const trip = travelCoach("hider", t);
@@ -1690,6 +1703,16 @@ export function createSim(host: SimHost) {
     return { title: `Hiding at ${s!.hider.zone ? plainName(s!.hider.zone.name) : "your station"}`, sub: "Sit tight. Tap a card to play it, or the map to shift about in your zone." };
   }
 
+  let loadingTimetable = false;
+  function loadTimetable() {
+    loadingTimetable = true;
+    host.render();
+    void host
+      .calculate()
+      .catch((e) => host.setStatus(`Could not load the timetable: ${(e as Error).message}`, true))
+      .finally(() => ((loadingTimetable = false), host.render()));
+  }
+
   const heatBar = (h: Heat) => el("div", { class: `heat ${h}` }, el("i"), el("i"), el("i"), el("i"));
 
   /** What the computer seekers are up to, for the hider watching them. */
@@ -1697,16 +1720,26 @@ export function createSim(host: SimHost) {
     const at = positionOf(s!, "seeker", t);
     const trip = s!.seeker.trip && t < s!.seeker.trip.arrive ? s!.seeker.trip : null;
     const home = `You're hiding at ${plainName(s!.hider.zone?.name ?? "your station")}.`;
-    const km = haversine(at.pos, positionOf(s!, "hider", t).pos);
-    const far = `They're ${formatDistance(Math.max(MILE_M / 4, Math.round(km / (MILE_M / 4)) * (MILE_M / 4)))} away.`;
+    // Under that curse the tracker shows the hider to them, not them to the hider.
+    if (s!.hider.untethered) return { title: "You can't see the seekers", sub: `They can see you (Curse of the Untethered Spirit). ${home}` };
+    const metres = haversine(at.pos, positionOf(s!, "hider", t).pos);
+    const far = `They're ${formatDistance(Math.max(MILE_M / 4, Math.round(metres / (MILE_M / 4)) * (MILE_M / 4)))} away.`;
     const thermo = openQuestion(s!)?.status === "travelling";
     if (trip && thermo) return { title: "The seekers are doing a thermometer", sub: `${far} They'll ask if they got hotter or colder.`, extra: journey(trip, t) };
     if (trip) return { title: at.riding ? `The seekers are on the ${at.line}` : "The seekers are on the move", sub: `${far} ${home}`, extra: journey(trip, t) };
     if (s!.frozenUntil !== undefined && t < s!.frozenUntil) return { title: "The seekers are frozen", sub: `Until ${formatTime(s!.frozenUntil)}. ${home}` };
     const busy = blockingCurse(s!, t, "questions") ?? blockingCurse(s!, t, "transit");
     if (busy) return { title: "Your curse is holding them up", sub: `${curseOf(busy).name}. ${far}` };
+    const slow = activeCurses(s!, t).find((c) => SLOWS_MIN[c.key]);
+    if (slow) return { title: "Your curse is slowing them down", sub: `${curseOf(slow).name}. ${far}` };
     return { title: "The seekers are thinking...", sub: `${far} ${home}` };
   }
+
+  /**
+   * A place to stand in a station's zone, off the station itself: the seekers'
+   * journeys end there, so a hider on it would be found as they arrive.
+   */
+  const spotNear = (z: SimZone) => hidingSpot(z, zoneRadiusM(s!), Math.random, (p) => nearestStation(p)?.station === z.station);
 
   /** Choose a good hiding place for the player: one of the harder ones, at random. */
   function surprise() {
@@ -1717,9 +1750,10 @@ export function createSim(host: SimHost) {
     for (let k = 0; k < 8; k++) {
       const zone = chooseZone(ctx, Math.floor(Math.random() * 2 ** 31), game.config.origin, far);
       if (!zone) return;
-      const trip = planTrip(ctx.tt, positionOf(s, "hider", t).pos, zone, t, game.config.walk, { toName: plainName(zone.name) });
+      const pos = spotNear(zone);
+      const trip = planTrip(ctx.tt, positionOf(s, "hider", t).pos, pos, t, game.config.walk, { toName: plainName(zone.name) });
       if (trip.arrive > hideEnd(game.config)) continue;
-      goTo = { who: "hider", pos: { lat: zone.lat, lon: zone.lon }, name: plainName(zone.name), trip };
+      goTo = { who: "hider", pos, name: plainName(zone.name), trip };
       host.render();
       host.fit(trip.legs.flatMap((l) => l.path), 300);
       return;
@@ -2191,7 +2225,7 @@ export function createSim(host: SimHost) {
       "div",
       { class: `dock${tucked ? " tucked" : ""}` },
       missing,
-      asked && tab === "main" ? null : coachBar(hider ? hiderCoach(t) : seekerCoach(t)),
+      asked && tab === "main" && !tucked ? null : coachBar(hider ? hiderCoach(t) : seekerCoach(t)),
       el(
         "div",
         { class: "docktabs" },

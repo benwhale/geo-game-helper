@@ -179,7 +179,9 @@ export class ComputerSeeker {
       return this.lineAsk(s, trip, t);
     }
     // Everything they might be waiting on, whichever came last.
-    const think = ph === "endgame" ? LOOK_S : THINK_S * (0.7 + 0.8 * rng(s.config.seed ^ s.questions.length ^ (s.searches.length * 977))());
+    // Dice before every step, doors that won't open: each decision takes longer.
+    const slowed = activeCurses(s, t).reduce((m, c) => m + (SLOWS_MIN[c.key] ?? 0), 0) * (ph === "endgame" ? 15 : 60);
+    const think = slowed + (ph === "endgame" ? LOOK_S : THINK_S * (0.7 + 0.8 * rng(s.config.seed ^ s.questions.length ^ (s.searches.length * 977))()));
     const since = Math.max(
       hideEnd(s.config),
       trip?.arrive ?? 0,
@@ -418,7 +420,7 @@ export class ComputerSeeker {
   belief(s: SimState, actions: Action[], ctx: SeekerContext, t: number): Belief {
     const answered = s.questions.filter((q) => q.status === "answered" && q.question && q.askedAt >= (s.hider.lastMove?.at ?? 0));
     const been = s.seeker.trip && t < s.seeker.trip.arrive ? Math.floor(t / 60) : s.seeker.trip?.arrive;
-    const key = [s.config.id, s.hider.lastMove?.at, s.hider.zoneScale, s.endgameAt, been, answered.map((q) => q.id + q.answer)].join("|");
+    const key = [s.config.id, s.hider.lastMove?.at, s.hider.zoneScale, s.endgameAt, been, ctx.sets.size, answered.map((q) => q.id + q.answer)].join("|");
     if (this.believed?.key === key && this.believed.ctx.zones === ctx.zones && this.believed.ctx.sets === ctx.sets) return this.believed.belief;
     const places = this.candidates(s, ctx);
     const p = Float64Array.from(places, (c) => c.prior);
@@ -721,3 +723,28 @@ export function choreMinutes(s: SimState, c: CastCurse): number {
 }
 
 const questionId = (s: SimState, t: number) => `s${hash(`${s.config.id}|${s.questions.length}|${Math.floor(t * 1000)}`).toString(36)}-${s.questions.length}`;
+
+/** Curses that slow the computer down for as long as they last: rough extra minutes each time it decides what to do. */
+export const SLOWS_MIN: Record<string, number> = {
+  "curse-gambler-s-feet": 4,
+  "curse-jammed-door": 5,
+  "curse-right-turn": 3,
+  "curse-impenetrable-fog": 4,
+};
+
+/** Curses about hands, voices, phones and stamina, which mean nothing to a computer. */
+export const COMPUTER_IGNORES = new Set([
+  "curse-express-route",
+  "curse-non-dominant-hand",
+  "curse-shark",
+  "curse-runner",
+  "curse-long-shot",
+  "curse-data-leak",
+  "curse-zipped-lip",
+  "curse-passenger-princess",
+  "curse-landline",
+  "curse-seabird",
+  "curse-thirsty-toad",
+  "curse-hoarfrost",
+  "curse-rochambeau",
+]);

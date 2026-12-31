@@ -6,9 +6,10 @@ import { haversine, offset, type LatLon } from "../src/core/geo";
 import { buildTimetable } from "../src/core/gtfs";
 import { DEFAULT_WALK } from "../src/core/router";
 import { cardType, hideEnd, replay, stampAfter, type Action, type ActionBody, type SimConfig, type SimState } from "../src/core/sim/game";
-import { fullDeck, POWERUPS } from "../src/core/sim/cards";
+import { hidingSpot } from "../src/core/sim/bot";
+import { CARD_BY_KEY, fullDeck, POWERUPS, rng } from "../src/core/sim/cards";
 import { hiderWaitsUntil } from "../src/core/sim/pace";
-import { ComputerSeeker, type SeekerContext } from "../src/core/sim/seeker";
+import { COMPUTER_IGNORES, ComputerSeeker, SLOWS_MIN, type SeekerContext } from "../src/core/sim/seeker";
 import { isSavedGame } from "../src/core/sim/share";
 import { planTrip, walkTrip } from "../src/core/sim/travel";
 
@@ -120,6 +121,49 @@ describe("the computer seekers", () => {
     expect(at).toBeGreaterThan(END + 5 * 60);
     expect(seekers.act(s, g.actions, ctx, at - 5)).toEqual([]);
     expect(seekers.act(s, g.actions, ctx, at)).toEqual([{ type: "clearCurse", card }]);
+  });
+});
+
+describe("curses and places the seekers meet part way through", () => {
+  const card = (key: string) => fullDeck(true).find((c) => c.key === key)!.id;
+
+  it("are slowed by curses that make every step a chore", () => {
+    const s = structuredClone(game().state());
+    const before = new ComputerSeeker().nextAt(s, END + 20)!;
+    s.curses.push({ card: card("curse-jammed-door"), key: "curse-jammed-door", castAt: END + 10, endsAt: END + 3600 });
+    expect(new ComputerSeeker().nextAt(s, END + 20)! - before).toBe(SLOWS_MIN["curse-jammed-door"] * 60);
+  });
+
+  it("knows which curses it handles by real keys", () => {
+    for (const k of [...Object.keys(SLOWS_MIN), ...COMPUTER_IGNORES]) expect(CARD_BY_KEY.has(k), k).toBe(true);
+  });
+
+  it("think again when places arrive in the same map", () => {
+    const g = game();
+    const seekers = new ComputerSeeker();
+    const some = new Map(sets);
+    some.delete("park");
+    const asked = { id: "q", category: "matching" as const, template: "matching:park", label: "Matching", question: { type: "matching" as const, seeker: ORIGIN, subject: "park", answer: "yes" as const } };
+    g.add(END + 60, "seeker", { type: "ask", q: asked });
+    const s = g.add(END + 120, "hider", { type: "answer", qid: "q", answer: "no" });
+    const bravo = () => {
+      const b = seekers.belief(s, g.actions, { ...ctx, sets: some }, END + 130);
+      return b.p[b.places.findIndex((x) => x.name === "Bravo")];
+    };
+    const blind = bravo();
+    some.set("park", sets.get("park")!);
+    expect(bravo()).toBeLessThan(blind / 5);
+  });
+});
+
+describe("a place picked for the hider", () => {
+  it("is off the station but inside its zone", () => {
+    const rand = rng(3);
+    for (let i = 0; i < 50; i++) {
+      const d = haversine(zoneAt("Delta"), hidingSpot(zoneAt("Delta"), 400, rand));
+      expect(d).toBeGreaterThan(120);
+      expect(d).toBeLessThan(320);
+    }
   });
 });
 
